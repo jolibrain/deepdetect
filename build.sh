@@ -4,7 +4,7 @@ set -e
 
 # Deepdetect architecture and build profiles
 deepdetect_arch=(cpu gpu jetson)
-deepdetect_cpu_build_profiles=(default armv7 ncnn onnxruntime)
+deepdetect_cpu_build_profiles=(default armv7 onnxruntime)
 deepdetect_gpu_build_profiles=(default tensorrt onnxruntime tensorrt_onnxruntime)
 deepdetect_gpu_variants=(default legacy61)
 
@@ -300,15 +300,15 @@ cpu_build() {
 
     case ${DEEPDETECT_BUILD} in
 
-    "armv7"|"ncnn")
-        cmake .. -DUSE_CPU_ONLY=ON -DUSE_PYTORCH_WORKER=OFF -DUSE_TENSORRT=OFF -DUSE_CUDA_CV=OFF -DUSE_PREBUILT_TORCH=OFF -DUSE_NCNN=ON -DUSE_HDF5=OFF -DUSE_TORCH=OFF -DRELEASE=${DEEPDETECT_RELEASE} -DBUILD_TESTS=${BUILD_TESTS} -DOpenCV_DIR=${DEEPDETECT_OPENCV4_BUILD_PATH}
-        cmake --build . --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
-        ;; 
+    "armv7")
+        cmake .. -DUSE_NCNN=ON -DRPI3=ON -DUSE_HDF5=OFF -DUSE_TORCH=OFF -DRELEASE=${DEEPDETECT_RELEASE} -DBUILD_TESTS=${BUILD_TESTS} -DOpenCV_DIR=${DEEPDETECT_OPENCV4_BUILD_PATH}
+        make -j6
+        ;;
 
     "onnxruntime")
-            cmake .. -DUSE_ONNXRUNTIME=ON -DUSE_ONNXRUNTIME_CPU_ONLY=ON -DUSE_TORCH=OFF -DUSE_XGBOOST=OFF -DUSE_CPU_ONLY=ON -DUSE_SIMSEARCH=OFF -DUSE_TSNE=OFF -DUSE_NCNN=OFF -DRELEASE=${DEEPDETECT_RELEASE} -DBUILD_TESTS=${BUILD_TESTS} -DOpenCV_DIR=${DEEPDETECT_OPENCV4_BUILD_PATH}
-            make -j6
-            ;;
+        cmake .. -DUSE_ONNXRUNTIME=ON -DUSE_ONNXRUNTIME_CPU_ONLY=ON -DUSE_TORCH=OFF -DUSE_CPU_ONLY=ON -DUSE_SIMSEARCH=OFF -DUSE_TSNE=OFF -DUSE_NCNN=OFF -DRELEASE=${DEEPDETECT_RELEASE} -DBUILD_TESTS=${BUILD_TESTS} -DOpenCV_DIR=${DEEPDETECT_OPENCV4_BUILD_PATH}
+        make -j6
+        ;;
 
     *)
         configure_prebuilt_torch
@@ -323,7 +323,7 @@ gpu_build() {
     local extra_flags=
     local torch_flags
     torch_flags=$(prebuilt_torch_flags)
-    local default_flags="${torch_flags} -DUSE_FAISS=OFF -DUSE_CUDNN=ON -DUSE_SIMSEARCH=OFF -DUSE_TSNE=OFF -DUSE_TORCH=ON -DUSE_OPENCV_VERSION=4 -DOpenCV_DIR=${DEEPDETECT_OPENCV4_BUILD_PATH}"
+    local default_flags="${torch_flags} -DUSE_FAISS=OFF -DUSE_CUDNN=ON -DUSE_XGBOOST=OFF -DUSE_SIMSEARCH=OFF -DUSE_TSNE=OFF -DUSE_TORCH=ON -DUSE_OPENCV_VERSION=4 -DOpenCV_DIR=${DEEPDETECT_OPENCV4_BUILD_PATH}"
 
     case ${DEEPDETECT_BUILD} in
         "tensorrt")
@@ -354,7 +354,7 @@ gpu_build() {
 }
 
 jetson_build() {
-    local default_flags="-DUSE_FAISS=OFF -DUSE_SIMSEARCH=OFF -DUSE_TSNE=OFF -DUSE_TORCH=OFF -DJETSON=ON -DUSE_TENSORRT=ON -DUSE_CUDA_CV=ON -DUSE_OPENCV_VERSION=4 -DOpenCV_DIR=${DEEPDETECT_OPENCV4_BUILD_PATH} -DBUILD_TESTS=${BUILD_TESTS}"
+    local default_flags="-DUSE_FAISS=OFF -DUSE_XGBOOST=OFF -DUSE_SIMSEARCH=OFF -DUSE_TSNE=OFF -DUSE_TORCH=OFF -DJETSON=ON -DUSE_TENSORRT=ON -DUSE_CUDA_CV=ON -DUSE_OPENCV_VERSION=4 -DOpenCV_DIR=${DEEPDETECT_OPENCV4_BUILD_PATH} -DBUILD_TESTS=${BUILD_TESTS}"
 
     cmake .. $default_flags -DCUDA_ARCH="${DEEPDETECT_JETSON_ARCH}" -DRELEASE="${DEEPDETECT_RELEASE}"
     make -j6
