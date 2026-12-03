@@ -115,10 +115,12 @@ namespace dd
     int _height = 0; /**< default model height. */
     int _dla = -1;
     nvinfer1::DataType _datatype = nvinfer1::DataType::kFLOAT;
+    int _opt_batch_size = 0; // 0 = auto (max(1, _max_batch_size / 2))
     int _max_batch_size = 48;
     size_t _max_workspace_size = 1 << 30; // 1GB
     int _results_height = -1;
     std::string _engineFileName = "TRTengine";
+    std::string _extract_layer = "";
     bool _readEngine = true;
     bool _writeEngine = true;
     std::string _arch;
