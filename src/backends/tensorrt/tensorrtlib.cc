@@ -89,6 +89,41 @@ namespace dd
       }
   }
 
+  static size_t extract_sample_size(const nvinfer1::Dims &dims)
+  {
+    if (dims.nbDims < 2)
+      throw MLLibBadParamException(
+          "extract_layer output model requires at least 2 output dimensions");
+
+    size_t sample_size = 1;
+    for (int d = 1; d < dims.nbDims; ++d)
+      {
+        if (dims.d[d] <= 0)
+          throw MLLibBadParamException(
+              "Invalid non-positive output dimension in extract_layer");
+        sample_size *= static_cast<size_t>(dims.d[d]);
+      }
+    return sample_size;
+  }
+
+  static bool engine_has_dynamic_inputs(const nvinfer1::ICudaEngine &engine)
+  {
+    for (int i = 0; i < engine.getNbIOTensors(); ++i)
+      {
+        const char *name = engine.getIOTensorName(i);
+        if (engine.getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT)
+          {
+            nvinfer1::Dims dims = engine.getTensorShape(name);
+            for (int d = 0; d < dims.nbDims; ++d)
+              {
+                if (dims.d[d] < 0)
+                  return true;
+              }
+          }
+      }
+    return false;
+  }
+
   // Replacement function for platformHasFastFp16()
   bool platformHasFastFp16()
   {
@@ -181,6 +216,7 @@ namespace dd
     _height = tl._height;
     _dla = tl._dla;
     _datatype = tl._datatype;
+    _opt_batch_size = tl._opt_batch_size;
     _max_batch_size = tl._max_batch_size;
     _max_workspace_size = tl._max_workspace_size;
     _results_height = tl._results_height;
@@ -260,8 +296,25 @@ namespace dd
     if (ad.has("maxBatchSize"))
       {
         int nmbs = ad.get("maxBatchSize").get<int>();
+        if (nmbs < 1)
+          throw MLLibBadParamException("maxBatchSize must be >= 1");
         _max_batch_size = nmbs;
         this->_logger->info("setting max batch size to {}", _max_batch_size);
+      }
+    if (ad.has("optBatchSize"))
+      {
+        int nobs = ad.get("optBatchSize").get<int>();
+        if (nobs < 1)
+          throw MLLibBadParamException("optBatchSize must be >= 1");
+        _opt_batch_size = nobs;
+        this->_logger->info("setting opt batch size to {}", _opt_batch_size);
+      }
+    if (_opt_batch_size > _max_batch_size)
+      {
+        throw MLLibBadParamException("optBatchSize ("
+                                     + std::to_string(_opt_batch_size)
+                                     + ") cannot exceed maxBatchSize ("
+                                     + std::to_string(_max_batch_size) + ")");
       }
     if (ad.has("nclasses"))
       {
@@ -592,8 +645,104 @@ namespace dd
     /*if (_calibrator)
       _builderc->setInt8Calibrator(_calibrator.get());*/
 
-    // TODO check with onnx models dynamic shape
-    this->_logger->warn("Onnx model: max batch size not used");
+    bool has_dynamic_inputs = false;
+    for (int i = 0; i < network->getNbInputs(); ++i)
+      {
+        nvinfer1::Dims in_dims = network->getInput(i)->getDimensions();
+        for (int d = 0; d < in_dims.nbDims; ++d)
+          {
+            if (in_dims.d[d] < 0)
+              {
+                has_dynamic_inputs = true;
+                break;
+              }
+          }
+        if (has_dynamic_inputs)
+          break;
+      }
+
+    if (has_dynamic_inputs)
+      {
+        nvinfer1::IOptimizationProfile *profile
+            = _builder->createOptimizationProfile();
+        int max_bs = std::max(1, _max_batch_size);
+        int min_bs = 1;
+        int opt_bs = _opt_batch_size > 0 ? std::min(_opt_batch_size, max_bs)
+                                         : std::max(1, max_bs / 2);
+
+        for (int i = 0; i < network->getNbInputs(); ++i)
+          {
+            nvinfer1::ITensor *in_tensor = network->getInput(i);
+            nvinfer1::Dims in_dims = in_tensor->getDimensions();
+            nvinfer1::Dims min_dims = in_dims;
+            nvinfer1::Dims opt_dims = in_dims;
+            nvinfer1::Dims max_dims = in_dims;
+
+            for (int d = 0; d < in_dims.nbDims; ++d)
+              {
+                if (in_dims.d[d] < 0)
+                  {
+                    if (d == 0)
+                      {
+                        min_dims.d[d] = min_bs;
+                        opt_dims.d[d] = opt_bs;
+                        max_dims.d[d] = max_bs;
+                      }
+                    else if (in_dims.nbDims == 4 && d == 2
+                             && this->_inputc._height > 0)
+                      {
+                        min_dims.d[d] = this->_inputc._height;
+                        opt_dims.d[d] = this->_inputc._height;
+                        max_dims.d[d] = this->_inputc._height;
+                      }
+                    else if (in_dims.nbDims == 4 && d == 3
+                             && this->_inputc._width > 0)
+                      {
+                        min_dims.d[d] = this->_inputc._width;
+                        opt_dims.d[d] = this->_inputc._width;
+                        max_dims.d[d] = this->_inputc._width;
+                      }
+                    else
+                      {
+                        throw MLLibBadParamException(
+                            "Unsupported dynamic non-batch dimension on input "
+                            + std::string(in_tensor->getName()));
+                      }
+                  }
+              }
+
+            if (!profile->setDimensions(in_tensor->getName(),
+                                        nvinfer1::OptProfileSelector::kMIN,
+                                        min_dims)
+                || !profile->setDimensions(in_tensor->getName(),
+                                           nvinfer1::OptProfileSelector::kOPT,
+                                           opt_dims)
+                || !profile->setDimensions(in_tensor->getName(),
+                                           nvinfer1::OptProfileSelector::kMAX,
+                                           max_dims))
+              {
+                throw MLLibInternalException(
+                    "Failed setting TensorRT optimization profile dimensions "
+                    "for input "
+                    + std::string(in_tensor->getName()));
+              }
+
+            this->_logger->info(
+                "Onnx dynamic optimization profile for {}: min_bs={}, "
+                "opt_bs={}, max_bs={}",
+                in_tensor->getName(), min_dims.d[0], opt_dims.d[0],
+                max_dims.d[0]);
+          }
+
+        if (_builderc->addOptimizationProfile(profile) < 0)
+          throw MLLibInternalException(
+              "Invalid TensorRT optimization profile for model "
+              + this->_mlmodel._model);
+      }
+    else
+      {
+        this->_logger->warn("Onnx model: max batch size not used");
+      }
     _builderc->setMemoryPoolLimit(nvinfer1::MemoryPoolType::kWORKSPACE,
                                   _max_workspace_size);
 
@@ -760,25 +909,29 @@ namespace dd
           this->_logger->warn("could not determine number of classes");
 
         bool engineRead = false;
-        std::string engine_path = this->_mlmodel._repo + "/" + _engineFileName
-                                  + "_arch" + _arch + "_"
-                                  + dtype_to_str(_datatype) + "_bs"
-                                  + std::to_string(_max_batch_size);
+        int resolved_opt_bs = _opt_batch_size > 0
+                                  ? std::min(_opt_batch_size, _max_batch_size)
+                                  : std::max(1, _max_batch_size / 2);
+        std::string base_engine_path = this->_mlmodel._repo + "/"
+                                       + _engineFileName + "_arch" + _arch
+                                       + "_" + dtype_to_str(_datatype);
+        std::string dyn_engine_path = base_engine_path + "_opt"
+                                      + std::to_string(resolved_opt_bs) + "_bs"
+                                      + std::to_string(_max_batch_size);
+        std::string static_engine_path
+            = base_engine_path + "_bs" + std::to_string(_max_batch_size);
 
         if (_readEngine)
           {
-            int bs = findEngineBS(this->_mlmodel._repo, _engineFileName, _arch,
-                                  _datatype);
-            if (bs != _max_batch_size && bs != -1)
+            bool reading_dyn_path = true;
+            std::ifstream file(dyn_engine_path, std::ios::binary);
+            if (!file.good() && _opt_batch_size == 0)
               {
-                throw MLLibBadParamException(
-                    "found existing engine with max_batch_size "
-                    + std::to_string(bs) + " instead of "
-                    + std::to_string(_max_batch_size)
-                    + " / either delete it or set your maxBatchSize to "
-                    + std::to_string(bs));
+                reading_dyn_path = false;
+                file.clear();
+                file.open(static_engine_path, std::ios::binary);
               }
-            std::ifstream file(engine_path, std::ios::binary);
+
             if (file.good())
               {
                 std::vector<char> trtModelStream;
@@ -809,6 +962,14 @@ namespace dd
                       }
                   }
 
+                // Never treat a legacy static-named file as a dynamic engine
+                if (!shouldRecompile && _engine != nullptr && !reading_dyn_path
+                    && engine_has_dynamic_inputs(*_engine))
+                  {
+                    _engine = nullptr;
+                    shouldRecompile = true;
+                  }
+
                 if (!shouldRecompile)
                   {
                     if (_engine == nullptr)
@@ -820,9 +981,20 @@ namespace dd
               }
             else
               {
+                int bs = findEngineBS(this->_mlmodel._repo, _engineFileName,
+                                      _arch, _datatype);
+                if (bs != _max_batch_size && bs != -1)
+                  {
+                    throw MLLibBadParamException(
+                        "found existing engine with max_batch_size "
+                        + std::to_string(bs) + " instead of "
+                        + std::to_string(_max_batch_size)
+                        + " / either delete it or set your maxBatchSize to "
+                        + std::to_string(bs));
+                  }
                 this->_logger->warn(
-                    "Could not read engine at {}, will recompile.",
-                    engine_path);
+                    "Could not read engine at {} (or {}), will recompile.",
+                    dyn_engine_path, static_engine_path);
               }
           }
 
@@ -876,7 +1048,10 @@ namespace dd
 
             if (_writeEngine)
               {
-                std::ofstream p(engine_path, std::ios::binary);
+                const std::string &write_path
+                    = engine_has_dynamic_inputs(*_engine) ? dyn_engine_path
+                                                          : static_engine_path;
+                std::ofstream p(write_path, std::ios::binary);
                 nvinfer1::IHostMemory *trtModelStream = _engine->serialize();
                 p.write(reinterpret_cast<const char *>(trtModelStream->data()),
                         trtModelStream->size());
@@ -918,11 +1093,36 @@ namespace dd
 
                 if (_explicit_batch)
                   {
-                    this->_logger->warn(
-                        "Explicit batch: set max batch size to "
-                        "model batch size {}",
-                        _dims.d[0]);
-                    _max_batch_size = _dims.d[0];
+                    if (_dims.d[0] > 0)
+                      {
+                        this->_logger->warn(
+                            "Explicit batch: set max batch size to "
+                            "model batch size {}",
+                            _dims.d[0]);
+                        _max_batch_size = static_cast<int>(_dims.d[0]);
+                      }
+                    else if (_engine->getNbOptimizationProfiles() > 0)
+                      {
+                        nvinfer1::Dims min_in_dims = _engine->getProfileShape(
+                            _inputNames[0].c_str(), 0,
+                            nvinfer1::OptProfileSelector::kMIN);
+                        nvinfer1::Dims opt_in_dims = _engine->getProfileShape(
+                            _inputNames[0].c_str(), 0,
+                            nvinfer1::OptProfileSelector::kOPT);
+                        nvinfer1::Dims max_in_dims = _engine->getProfileShape(
+                            _inputNames[0].c_str(), 0,
+                            nvinfer1::OptProfileSelector::kMAX);
+                        if (max_in_dims.nbDims > 0 && max_in_dims.d[0] > 0)
+                          {
+                            this->_logger->info(
+                                "Dynamic explicit batch: profile min_bs={}, "
+                                "opt_bs={}, max_bs={}",
+                                min_in_dims.d[0], opt_in_dims.d[0],
+                                max_in_dims.d[0]);
+                            _max_batch_size
+                                = static_cast<int>(max_in_dims.d[0]);
+                          }
+                      }
                   }
               }
           }
@@ -942,6 +1142,8 @@ namespace dd
                   throw MLLibBadParamException(
                       "Bbox model requires 3 output dimensions, found "
                       + std::to_string(_dims.nbDims));
+                if (_results_height <= 0 && _dims.d[1] > 0)
+                  _results_height = static_cast<int>(_dims.d[1]);
 
                 _outputNames.push_back("keep_count");
                 allocate_buffer_array();
@@ -981,14 +1183,10 @@ namespace dd
                 if (_template == "consistency")
                   _inputNames.push_back("mask");
                 allocate_buffer_array();
-
-                if (_dims.nbDims == 4)
-                  _floatOut.resize(_max_batch_size * _dims.d[1] * _dims.d[2]
-                                   * _dims.d[3]);
-                else
-                  throw MLLibBadParamException(
-                      "raw/image output model requires 4 output "
-                      "dimensions");
+                size_t sample_out_size = extract_sample_size(_dims);
+                size_t total_out_size
+                    = static_cast<size_t>(_max_batch_size) * sample_out_size;
+                _floatOut.resize(total_out_size);
 
                 if (inputc._bw)
                   cudaMalloc(&_buffers[_inputIndices[0]],
@@ -1004,8 +1202,7 @@ namespace dd
                                  * inputc._height * sizeof(float));
 
                 cudaMalloc(&_buffers[_outputIndices[0]],
-                           _max_batch_size * _dims.d[1] * _dims.d[2]
-                               * _dims.d[3] * sizeof(float));
+                           total_out_size * sizeof(float));
               }
             else // classification / regression
               {
@@ -1077,12 +1274,11 @@ namespace dd
 
         // some models don't support dynamic batch size (ex: onnx)
         // this can lead to undetected bad predictions
-        if (num_processed > _dims.d[0])
+        if (num_processed > _max_batch_size)
           throw MLLibBadParamException(
               "Trying to process " + std::to_string(num_processed)
               + " element, but the model has a maximum batch size of "
-              + std::to_string(_dims.d[0]));
-
+              + std::to_string(_max_batch_size));
         try
           {
 #ifdef USE_CUDA_CV
@@ -1120,9 +1316,44 @@ namespace dd
               }
             else
               {
+                if (_engine->getNbOptimizationProfiles() > 0
+                    && _context->getOptimizationProfile() < 0)
+                  {
+                    if (!_context->setOptimizationProfileAsync(0, cstream))
+                      throw MLLibInternalException(
+                          "Failed setting TensorRT optimization profile 0");
+                  }
+
                 for (size_t i = 0; i < _inputNames.size(); ++i)
-                  _context->setTensorAddress(_inputNames[i].c_str(),
-                                             _buffers[_inputIndices[i]]);
+                  {
+                    nvinfer1::Dims in_dims
+                        = _engine->getTensorShape(_inputNames[i].c_str());
+                    bool has_dyn_dim = false;
+                    for (int d = 0; d < in_dims.nbDims; ++d)
+                      {
+                        if (in_dims.d[d] < 0)
+                          {
+                            has_dyn_dim = true;
+                            if (d == 0)
+                              in_dims.d[d] = num_processed;
+                            else if (in_dims.nbDims == 4 && d == 2)
+                              in_dims.d[d] = inputc._height;
+                            else if (in_dims.nbDims == 4 && d == 3)
+                              in_dims.d[d] = inputc._width;
+                          }
+                      }
+                    if (has_dyn_dim
+                        && !_context->setInputShape(_inputNames[i].c_str(),
+                                                    in_dims))
+                      {
+                        throw MLLibInternalException(
+                            "Failed setting dynamic input shape for "
+                            + _inputNames[i]);
+                      }
+
+                    _context->setTensorAddress(_inputNames[i].c_str(),
+                                               _buffers[_inputIndices[i]]);
+                  }
 
                 for (size_t i = 0; i < _outputNames.size(); ++i)
                   _context->setTensorAddress(_outputNames[i].c_str(),
@@ -1135,8 +1366,14 @@ namespace dd
 
             if (_bbox)
               {
+                size_t bbox_out_elems
+                    = this->_mlmodel.is_onnx_source()
+                          ? static_cast<size_t>(num_processed)
+                                * static_cast<size_t>(_results_height)
+                                * static_cast<size_t>(_dims.d[2])
+                          : _floatOut.size();
                 cudaMemcpyAsync(_floatOut.data(), _buffers[_outputIndices[0]],
-                                _floatOut.size() * sizeof(float),
+                                bbox_out_elems * sizeof(float),
                                 cudaMemcpyDeviceToHost, cstream);
                 cudaMemcpyAsync(_keepCount.data(), _buffers[_outputIndices[1]],
                                 num_processed * sizeof(int),
@@ -1157,8 +1394,10 @@ namespace dd
             // GAN/raw output
             else if (!extract_layer.empty())
               {
+                size_t sample_out_size = extract_sample_size(_dims);
                 cudaMemcpyAsync(_floatOut.data(), _buffers[_outputIndices[0]],
-                                _floatOut.size() * sizeof(float),
+                                static_cast<size_t>(num_processed)
+                                    * sample_out_size * sizeof(float),
                                 cudaMemcpyDeviceToHost, cstream);
                 cudaStreamSynchronize(cstream);
               }
@@ -1318,6 +1557,7 @@ namespace dd
           }
         else if (!extract_layer.empty())
           {
+            size_t sample_out_size = extract_sample_size(_dims);
             for (int j = 0; j < num_processed; j++)
               {
                 UnsupervisedResult result;
@@ -1327,8 +1567,16 @@ namespace dd
                   result._uri = std::to_string(idoffset + j);
                 result._loss = 0.0;
 
+                const float *sample_out
+                    = _floatOut.data()
+                      + static_cast<size_t>(j) * sample_out_size;
+
                 if (output_params->image)
                   {
+                    if (_dims.nbDims != 4)
+                      throw MLLibBadParamException(
+                          "raw/image output model requires 4 output "
+                          "dimensions");
                     size_t img_chan = size_t(_dims.d[1]);
                     size_t img_width = size_t(_dims.d[2]),
                            img_height = size_t(_dims.d[3]);
@@ -1345,18 +1593,18 @@ namespace dd
                               {
                                 vals_mat.at<cv::Vec3b>(y, x) = cv::Vec3b(
                                     static_cast<int8_t>(
-                                        (_floatOut[2 * chan_offset
-                                                   + y * img_width + x]
+                                        (sample_out[2 * chan_offset
+                                                    + y * img_width + x]
                                          + 1)
                                         * 255.0 / 2.0),
                                     static_cast<int8_t>(
-                                        (_floatOut[1 * chan_offset
-                                                   + y * img_width + x]
+                                        (sample_out[1 * chan_offset
+                                                    + y * img_width + x]
                                          + 1)
                                         * 255.0 / 2.0),
                                     static_cast<int8_t>(
-                                        (_floatOut[0 * chan_offset
-                                                   + y * img_width + x]
+                                        (sample_out[0 * chan_offset
+                                                    + y * img_width + x]
                                          + 1)
                                         * 255.0 / 2.0));
                               }
@@ -1364,7 +1612,7 @@ namespace dd
                               {
                                 vals_mat.at<int8_t>(y, x)
                                     = static_cast<int8_t>(
-                                        (_floatOut[y * img_width + x] + 1)
+                                        (sample_out[y * img_width + x] + 1)
                                         * 255.0 / 2.0);
                               }
                           }
@@ -1374,8 +1622,8 @@ namespace dd
                   }
                 else
                   {
-                    result._vals = std::vector<double>(_floatOut.begin(),
-                                                       _floatOut.end());
+                    result._vals = std::vector<double>(
+                        sample_out, sample_out + sample_out_size);
                   }
                 unsup_results.push_back(std::move(result));
               }

@@ -23,10 +23,127 @@
 #include "jsonapi.h"
 #include <gtest/gtest.h>
 #include <stdio.h>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <map>
+#include <vector>
 #include <cuda_runtime_api.h>
 
 using namespace dd;
+
+namespace
+{
+  struct TempTestRepo
+  {
+    std::string path;
+    explicit TempTestRepo(const std::string &p) : path(p)
+    {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+      std::filesystem::create_directories(path, ec);
+    }
+    ~TempTestRepo()
+    {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  };
+
+  void pb_varint(std::string &b, uint64_t v)
+  {
+    while (v >= 0x80)
+      {
+        b.push_back(static_cast<char>((v & 0x7f) | 0x80));
+        v >>= 7;
+      }
+    b.push_back(static_cast<char>(v));
+  }
+
+  void pb_u64(std::string &b, uint32_t field, uint64_t v)
+  {
+    pb_varint(b, (static_cast<uint64_t>(field) << 3) | 0ULL);
+    pb_varint(b, v);
+  }
+
+  void pb_bytes(std::string &b, uint32_t field, const std::string &s)
+  {
+    pb_varint(b, (static_cast<uint64_t>(field) << 3) | 2ULL);
+    pb_varint(b, s.size());
+    b.append(s);
+  }
+
+  struct OnnxDim
+  {
+    int64_t value = -1;
+    std::string param;
+  };
+
+  std::string make_vi(const std::string &name,
+                      const std::vector<OnnxDim> &dims)
+  {
+    std::string shape, tensor_type, type, vi;
+    for (const auto &d : dims)
+      {
+        std::string dim;
+        if (!d.param.empty())
+          pb_bytes(dim, 2, d.param);
+        else
+          pb_u64(dim, 1, static_cast<uint64_t>(d.value));
+        pb_bytes(shape, 1, dim);
+      }
+    pb_u64(tensor_type, 1, 1); // FLOAT
+    pb_bytes(tensor_type, 2, shape);
+    pb_bytes(type, 1, tensor_type);
+    pb_bytes(vi, 1, name);
+    pb_bytes(vi, 2, type);
+    return vi;
+  }
+
+  std::string make_node(const std::string &op, const std::string &name,
+                        const std::vector<std::string> &ins,
+                        const std::vector<std::string> &outs)
+  {
+    std::string n;
+    for (const auto &i : ins)
+      pb_bytes(n, 1, i);
+    for (const auto &o : outs)
+      pb_bytes(n, 2, o);
+    pb_bytes(n, 3, name);
+    pb_bytes(n, 4, op);
+    return n;
+  }
+
+  void write_onnx(const std::string &path,
+                  const std::vector<std::string> &nodes,
+                  const std::string &in_vi, const std::string &out_vi)
+  {
+    std::string graph, opset, model;
+    for (const auto &n : nodes)
+      pb_bytes(graph, 1, n);
+    pb_bytes(graph, 2, "ut_trt_graph");
+    pb_bytes(graph, 11, in_vi);
+    pb_bytes(graph, 12, out_vi);
+    pb_bytes(opset, 1, "");
+    pb_u64(opset, 2, 13);
+    pb_u64(model, 1, 7);
+    pb_bytes(model, 7, graph);
+    pb_bytes(model, 8, opset);
+
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(ofs.good());
+    ofs.write(model.data(), static_cast<std::streamsize>(model.size()));
+  }
+
+  int parse_status_code(const std::string &jstr, JDoc &jd)
+  {
+    jd.Parse<rapidjson::kParseNanAndInfFlag>(jstr.c_str());
+    EXPECT_TRUE(!jd.HasParseError());
+    return jd["status"]["code"].GetInt();
+  }
+}
 
 static std::string ok_str = "{\"status\":{\"code\":200,\"msg\":\"OK\"}}";
 static std::string created_str
@@ -368,3 +485,279 @@ TEST(tensorrtapi, service_predict_gan_onnx)
   ASSERT_TRUE(!fileops::file_exists(cyclegan_onnx_repo + "TRTengine_arch"
                                     + get_trt_archi() + "_int8_bs1"));
                                     }*/
+
+TEST(tensorrtapi, service_predict_extract_layer_batch_onnx)
+{
+  TempTestRepo tmp_repo("./ut_trt_extract_batch_repo/");
+  std::vector<OnnxDim> shape4d
+      = { { 2, "" }, { 3, "" }, { 16, "" }, { 16, "" } };
+  write_onnx(tmp_repo.path + "net_tensorRT.onnx",
+             { make_node("Relu", "relu0", { "input" }, { "output" }) },
+             make_vi("input", shape4d), make_vi("output", shape4d));
+
+  JsonAPI japi;
+  std::string sname = "onnx_extract_bs2";
+  std::string jstr
+      = "{\"mllib\":\"tensorrt\",\"description\":\"Test batched extract_layer "
+        "onnx\",\"type\":\"supervised\",\"model\":{\"repository\":\""
+        + tmp_repo.path
+        + "\"},\"parameters\":{\"input\":{\"connector\":\"image\",\"height\":"
+          "16,\"width\":16},\"mllib\":{\"maxBatchSize\":2,"
+          "\"maxWorkspaceSize\":64,\"gpuid\":0}}}";
+  ASSERT_EQ(created_str, japi.jrender(japi.service_create(sname, jstr)));
+
+  std::string cat_img = resnet_onnx_repo + "cat.jpg";
+  std::string dog_img = yolox_onnx_repo + "dog.jpg";
+  const size_t sample_elems = 3 * 16 * 16;
+
+  auto run_vals = [&](const std::string &data_json) {
+    std::string req
+        = "{\"service\":\"" + sname
+          + "\",\"parameters\":{\"input\":{\"height\":16,\"width\":16,"
+            "\"rgb\":true,\"scale\":0.00392},\"output\":{},\"mllib\":{"
+            "\"extract_layer\":\"last\"}},\"data\":"
+          + data_json + "}";
+    JDoc jd;
+    EXPECT_EQ(200,
+              parse_status_code(japi.jrender(japi.service_predict(req)), jd));
+    std::map<std::string, std::vector<double>> out;
+    const auto &preds = jd["body"]["predictions"];
+    for (rapidjson::SizeType i = 0; i < preds.Size(); ++i)
+      {
+        const auto &vals = preds[i]["vals"];
+        std::vector<double> v(vals.Size());
+        for (rapidjson::SizeType k = 0; k < vals.Size(); ++k)
+          v[k] = vals[k].GetDouble();
+        out[preds[i]["uri"].GetString()] = std::move(v);
+      }
+    return out;
+  };
+
+  auto cat_ref = run_vals("[\"" + cat_img + "\"]")[cat_img];
+  auto dog_ref = run_vals("[\"" + dog_img + "\"]")[dog_img];
+  auto batched = run_vals("[\"" + cat_img + "\",\"" + dog_img + "\"]");
+  ASSERT_EQ(sample_elems, cat_ref.size());
+  ASSERT_EQ(sample_elems, batched[cat_img].size());
+  ASSERT_EQ(sample_elems, batched[dog_img].size());
+
+  double max_cross_diff = 0.0;
+  for (size_t i = 0; i < sample_elems; ++i)
+    {
+      ASSERT_NEAR(cat_ref[i], batched[cat_img][i], 1e-5);
+      ASSERT_NEAR(dog_ref[i], batched[dog_img][i], 1e-5);
+      max_cross_diff = std::max(
+          max_cross_diff, std::abs(batched[cat_img][i] - batched[dog_img][i]));
+    }
+  ASSERT_GT(max_cross_diff, 1e-2);
+
+  auto run_imgs = [&](const std::string &data_json) {
+    std::string req
+        = "{\"service\":\"" + sname
+          + "\",\"parameters\":{\"input\":{\"height\":16,\"width\":16,"
+            "\"rgb\":true,\"scale\":0.00392},\"output\":{\"image\":true},"
+            "\"mllib\":{\"extract_layer\":\"last\"}},\"data\":"
+          + data_json + "}";
+    JDoc jd;
+    EXPECT_EQ(200,
+              parse_status_code(japi.jrender(japi.service_predict(req)), jd));
+    std::map<std::string, std::string> out;
+    const auto &preds = jd["body"]["predictions"];
+    for (rapidjson::SizeType i = 0; i < preds.Size(); ++i)
+      out[preds[i]["uri"].GetString()] = preds[i]["images"][0].GetString();
+    return out;
+  };
+
+  auto cat_img_ref = run_imgs("[\"" + cat_img + "\"]")[cat_img];
+  auto dog_img_ref = run_imgs("[\"" + dog_img + "\"]")[dog_img];
+  auto batched_imgs = run_imgs("[\"" + cat_img + "\",\"" + dog_img + "\"]");
+  ASSERT_EQ(cat_img_ref, batched_imgs[cat_img]);
+  ASSERT_EQ(dog_img_ref, batched_imgs[dog_img]);
+  ASSERT_NE(batched_imgs[cat_img], batched_imgs[dog_img]);
+
+  std::string engine_file
+      = tmp_repo.path + "TRTengine_arch" + get_trt_archi() + "_fp32_bs2";
+  ASSERT_TRUE(fileops::file_exists(engine_file));
+  ASSERT_EQ(ok_str,
+            japi.jrender(japi.service_delete(sname, "{\"clear\":\"lib\"}")));
+  ASSERT_FALSE(fileops::file_exists(engine_file));
+}
+
+TEST(tensorrtapi, service_predict_dynamic_batch_onnx)
+{
+  TempTestRepo tmp_repo("./ut_trt_dyn_batch_repo/");
+  std::vector<OnnxDim> in_dyn
+      = { { -1, "batch" }, { 3, "" }, { 16, "" }, { 16, "" } };
+  std::vector<OnnxDim> out_dyn = { { -1, "batch" }, { 3, "" } };
+  write_onnx(
+      tmp_repo.path + "net_tensorRT.onnx",
+      { make_node("GlobalAveragePool", "gap0", { "input" }, { "pooled" }),
+        make_node("Flatten", "flat0", { "pooled" }, { "prob" }) },
+      make_vi("input", in_dyn), make_vi("prob", out_dyn));
+
+  {
+    std::ofstream corresp(tmp_repo.path + "corresp.txt");
+    corresp << "0 ch0\n1 ch1\n2 ch2\n";
+  }
+
+  std::string cat_img = resnet_onnx_repo + "cat.jpg";
+  std::string dog_img = yolox_onnx_repo + "dog.jpg";
+  std::string horse_img = cyclegan_onnx_repo + "horse.jpg";
+  std::string cat_dup = tmp_repo.path + "cat_dup.jpg";
+  std::string dog_dup = tmp_repo.path + "dog_dup.jpg";
+  std::filesystem::copy_file(cat_img, cat_dup);
+  std::filesystem::copy_file(dog_img, dog_dup);
+
+  JsonAPI japi;
+  JDoc jd;
+
+  auto make_cfg = [&](const std::string &mllib_extra) {
+    return "{\"mllib\":\"tensorrt\",\"description\":\"dyn test\",\"type\":"
+           "\"supervised\",\"model\":{\"repository\":\""
+           + tmp_repo.path
+           + "\"},\"parameters\":{\"input\":{\"connector\":\"image\","
+             "\"height\":16,\"width\":16,\"rgb\":true,\"scale\":0.00392},"
+             "\"mllib\":{\"maxWorkspaceSize\":64,\"gpuid\":0,"
+           + mllib_extra + "}}}";
+  };
+
+  // 1. Parameter validation (optBatchSize > maxBatchSize, <= 0)
+  ASSERT_EQ(
+      400,
+      parse_status_code(
+          japi.jrender(japi.service_create(
+              "bad1",
+              make_cfg(
+                  "\"maxBatchSize\":4,\"optBatchSize\":8,\"nclasses\":3"))),
+          jd));
+  ASSERT_EQ(
+      400,
+      parse_status_code(
+          japi.jrender(japi.service_create(
+              "bad2",
+              make_cfg(
+                  "\"maxBatchSize\":4,\"optBatchSize\":0,\"nclasses\":3"))),
+          jd));
+  ASSERT_EQ(400,
+            parse_status_code(
+                japi.jrender(japi.service_create(
+                    "bad3", make_cfg("\"maxBatchSize\":0,\"nclasses\":3"))),
+                jd));
+
+  // 2. Dynamic batching (max=4 -> auto opt=2), partial bs=3, overflow bs=5,
+  // and cached engine reload
+  std::string sname = "onnx_dyn_cls";
+  std::string cls_cfg = make_cfg("\"maxBatchSize\":4,\"nclasses\":3");
+  ASSERT_EQ(created_str, japi.jrender(japi.service_create(sname, cls_cfg)));
+
+  auto run_cls = [&](const std::string &data_json, rapidjson::SizeType exp_n) {
+    std::string req
+        = "{\"service\":\"" + sname
+          + "\",\"parameters\":{\"input\":{\"height\":16,\"width\":16,"
+            "\"rgb\":true,\"scale\":0.00392},\"output\":{\"best\":3,"
+            "\"confidence_threshold\":0.0}},\"data\":"
+          + data_json + "}";
+    JDoc pjd;
+    EXPECT_EQ(200,
+              parse_status_code(japi.jrender(japi.service_predict(req)), pjd));
+    const auto &preds = pjd["body"]["predictions"];
+    EXPECT_EQ(exp_n, preds.Size());
+    std::map<std::string, std::map<std::string, double>> out;
+    for (rapidjson::SizeType i = 0; i < preds.Size(); ++i)
+      {
+        const auto &cls = preds[i]["classes"];
+        for (rapidjson::SizeType k = 0; k < cls.Size(); ++k)
+          out[preds[i]["uri"].GetString()][cls[k]["cat"].GetString()]
+              = cls[k]["prob"].GetDouble();
+      }
+    return out;
+  };
+
+  auto ref_cat = run_cls("[\"" + cat_img + "\"]", 1)[cat_img];
+  auto ref_dog = run_cls("[\"" + dog_img + "\"]", 1)[dog_img];
+  auto ref_horse = run_cls("[\"" + horse_img + "\"]", 1)[horse_img];
+  ASSERT_EQ(3U, ref_cat.size());
+
+  auto b3 = run_cls(
+      "[\"" + cat_img + "\",\"" + dog_img + "\",\"" + horse_img + "\"]", 3);
+  for (const auto &kv : ref_cat)
+    ASSERT_NEAR(kv.second, b3[cat_img][kv.first], 1e-5);
+  for (const auto &kv : ref_dog)
+    ASSERT_NEAR(kv.second, b3[dog_img][kv.first], 1e-5);
+  for (const auto &kv : ref_horse)
+    ASSERT_NEAR(kv.second, b3[horse_img][kv.first], 1e-5);
+
+  auto b5 = run_cls("[\"" + cat_img + "\",\"" + dog_img + "\",\"" + horse_img
+                        + "\",\"" + cat_dup + "\",\"" + dog_dup + "\"]",
+                    5);
+  for (const auto &kv : ref_cat)
+    {
+      ASSERT_NEAR(kv.second, b5[cat_img][kv.first], 1e-5);
+      ASSERT_NEAR(kv.second, b5[cat_dup][kv.first], 1e-5);
+    }
+  for (const auto &kv : ref_dog)
+    {
+      ASSERT_NEAR(kv.second, b5[dog_img][kv.first], 1e-5);
+      ASSERT_NEAR(kv.second, b5[dog_dup][kv.first], 1e-5);
+    }
+
+  std::string auto_opt_engine
+      = tmp_repo.path + "TRTengine_arch" + get_trt_archi() + "_fp32_opt2_bs4";
+  ASSERT_TRUE(fileops::file_exists(auto_opt_engine));
+
+  // Delete without clear:lib, recreate, and verify cached _opt2_bs4 reload
+  ASSERT_EQ(ok_str, japi.jrender(japi.service_delete(sname, "{}")));
+  ASSERT_TRUE(fileops::file_exists(auto_opt_engine));
+  ASSERT_EQ(created_str, japi.jrender(japi.service_create(sname, cls_cfg)));
+  auto b2_reload = run_cls("[\"" + cat_img + "\",\"" + dog_img + "\"]", 2);
+  for (const auto &kv : ref_cat)
+    ASSERT_NEAR(kv.second, b2_reload[cat_img][kv.first], 1e-5);
+  ASSERT_EQ(ok_str,
+            japi.jrender(japi.service_delete(sname, "{\"clear\":\"lib\"}")));
+  ASSERT_FALSE(fileops::file_exists(auto_opt_engine));
+
+  // 3. Explicit optBatchSize=3 + 2D dynamic extract_layer
+  std::string sname_opt = "onnx_dyn_opt3";
+  ASSERT_EQ(created_str,
+            japi.jrender(japi.service_create(
+                sname_opt, make_cfg("\"maxBatchSize\":4,\"optBatchSize\":3,"
+                                    "\"extract_layer\":\"last\""))));
+
+  auto run_ext = [&](const std::string &data_json) {
+    std::string req
+        = "{\"service\":\"" + sname_opt
+          + "\",\"parameters\":{\"input\":{\"height\":16,\"width\":16,"
+            "\"rgb\":true,\"scale\":0.00392},\"output\":{},\"mllib\":{"
+            "\"extract_layer\":\"last\"}},\"data\":"
+          + data_json + "}";
+    JDoc pjd;
+    EXPECT_EQ(200,
+              parse_status_code(japi.jrender(japi.service_predict(req)), pjd));
+    std::map<std::string, std::vector<double>> out;
+    const auto &preds = pjd["body"]["predictions"];
+    for (rapidjson::SizeType i = 0; i < preds.Size(); ++i)
+      {
+        const auto &vals = preds[i]["vals"];
+        std::vector<double> v(vals.Size());
+        for (rapidjson::SizeType k = 0; k < vals.Size(); ++k)
+          v[k] = vals[k].GetDouble();
+        out[preds[i]["uri"].GetString()] = std::move(v);
+      }
+    return out;
+  };
+
+  auto ext_cat = run_ext("[\"" + cat_img + "\"]")[cat_img];
+  auto ext_b3 = run_ext("[\"" + cat_img + "\",\"" + dog_img + "\",\""
+                        + horse_img + "\"]");
+  ASSERT_EQ(3U, ext_cat.size());
+  ASSERT_EQ(3U, ext_b3[cat_img].size());
+  ASSERT_EQ(3U, ext_b3[dog_img].size());
+  for (size_t i = 0; i < 3; ++i)
+    ASSERT_NEAR(ext_cat[i], ext_b3[cat_img][i], 1e-5);
+
+  std::string explicit_opt_engine
+      = tmp_repo.path + "TRTengine_arch" + get_trt_archi() + "_fp32_opt3_bs4";
+  ASSERT_TRUE(fileops::file_exists(explicit_opt_engine));
+  ASSERT_EQ(ok_str, japi.jrender(japi.service_delete(sname_opt,
+                                                     "{\"clear\":\"lib\"}")));
+  ASSERT_FALSE(fileops::file_exists(explicit_opt_engine));
+}
