@@ -31,6 +31,11 @@
 #include <map>
 #include <vector>
 #include <cuda_runtime_api.h>
+#include <atomic>
+#include <thread>
+#include "outputconnectorstrategy.h"
+#include "backends/tensorrt/tensorrtinputconns.h"
+#include "backends/tensorrt/tensorrtlib.h"
 
 using namespace dd;
 
@@ -332,6 +337,8 @@ TEST(tensorrtapi, service_predict_bbox_onnx)
   ASSERT_EQ(200, jd["status"]["code"].GetInt());
   ASSERT_TRUE(jd["body"]["predictions"].IsArray());
   ASSERT_EQ(jd["body"]["predictions"].Size(), 1);
+  ASSERT_EQ(resnet_onnx_repo + "cat.jpg",
+            std::string(jd["body"]["predictions"][0]["uri"].GetString()));
 
   auto &preds_cat = jd["body"]["predictions"][0]["classes"];
   ASSERT_EQ(preds_cat.Size(), 1);
@@ -760,4 +767,422 @@ TEST(tensorrtapi, service_predict_dynamic_batch_onnx)
   ASSERT_EQ(ok_str, japi.jrender(japi.service_delete(sname_opt,
                                                      "{\"clear\":\"lib\"}")));
   ASSERT_FALSE(fileops::file_exists(explicit_opt_engine));
+}
+
+TEST(tensorrtapi, service_predict_failed_inputs_no_vram_leak)
+{
+  TempTestRepo tmp_repo("./ut_trt_stream_leak_repo/");
+  std::vector<OnnxDim> in_dyn
+      = { { -1, "batch" }, { 3, "" }, { 16, "" }, { 16, "" } };
+  std::vector<OnnxDim> out_dyn = { { -1, "batch" }, { 3, "" } };
+  write_onnx(
+      tmp_repo.path + "net_tensorRT.onnx",
+      { make_node("GlobalAveragePool", "gap0", { "input" }, { "pooled" }),
+        make_node("Flatten", "flat0", { "pooled" }, { "prob" }) },
+      make_vi("input", in_dyn), make_vi("prob", out_dyn));
+
+  {
+    std::ofstream corresp(tmp_repo.path + "corresp.txt");
+    corresp << "0 ch0\n1 ch1\n2 ch2\n";
+  }
+
+  std::string missing_img = tmp_repo.path + "does_not_exist.png";
+  std::string corrupt_img = tmp_repo.path + "corrupt.png";
+  {
+    std::ofstream ofs(corrupt_img, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(ofs.good());
+    const std::string bad_bytes = "\x89PNG\r\n\x1a\ntruncated_corrupt_payload";
+    ofs.write(bad_bytes.data(),
+              static_cast<std::streamsize>(bad_bytes.size()));
+  }
+
+  std::string cat_img = resnet_onnx_repo + "cat.jpg";
+  std::string dog_img = yolox_onnx_repo + "dog.jpg";
+
+  JsonAPI japi;
+  std::string sname = "onnx_stream_leak";
+  std::string jstr
+      = "{\"mllib\":\"tensorrt\",\"description\":\"stream leak test\","
+        "\"type\":\"supervised\",\"model\":{\"repository\":\""
+        + tmp_repo.path
+        + "\"},\"parameters\":{\"input\":{\"connector\":\"image\","
+          "\"height\":16,\"width\":16,\"rgb\":true,\"scale\":0.00392},"
+          "\"mllib\":{\"maxBatchSize\":4,\"maxWorkspaceSize\":64,"
+          "\"gpuid\":0,\"nclasses\":3}}}";
+  ASSERT_EQ(created_str, japi.jrender(japi.service_create(sname, jstr)));
+
+  auto make_req = [&](const std::string &data_json, bool use_cuda_cv) {
+    return "{\"service\":\"" + sname
+           + "\",\"parameters\":{\"input\":{\"height\":16,\"width\":16,"
+             "\"rgb\":true,\"scale\":0.00392,\"cuda\":"
+           + (use_cuda_cv ? "true" : "false")
+           + "},\"output\":{\"best\":3,\"confidence_threshold\":0.0}},"
+             "\"data\":"
+           + data_json + "}";
+  };
+
+  auto extract_cls = [&](const std::string &req_json,
+                         rapidjson::SizeType exp_n) {
+    JDoc pjd;
+    EXPECT_EQ(200, parse_status_code(
+                       japi.jrender(japi.service_predict(req_json)), pjd));
+    const auto &preds = pjd["body"]["predictions"];
+    EXPECT_EQ(exp_n, preds.Size());
+    std::map<std::string, std::map<std::string, double>> out;
+    for (rapidjson::SizeType i = 0; i < preds.Size(); ++i)
+      {
+        const auto &cls = preds[i]["classes"];
+        for (rapidjson::SizeType k = 0; k < cls.Size(); ++k)
+          out[preds[i]["uri"].GetString()][cls[k]["cat"].GetString()]
+              = cls[k]["prob"].GetDouble();
+      }
+    return out;
+  };
+
+  // 1. Failure on the very first predict (initializes engine & stream, then
+  // throws in inputc.transform) must not wedge subsequent valid predicts.
+  {
+    JDoc ejd;
+    ASSERT_EQ(400,
+              parse_status_code(japi.jrender(japi.service_predict(make_req(
+                                    "[\"" + missing_img + "\"]", false))),
+                                ejd));
+  }
+
+  // Warm up valid CPU path (and CUDA CV path when enabled) before baseline.
+  auto ref_cpu
+      = extract_cls(make_req("[\"" + cat_img + "\"]", false), 1)[cat_img];
+  ASSERT_EQ(3U, ref_cpu.size());
+#ifdef USE_CUDA_CV
+  auto ref_cuda_cat
+      = extract_cls(make_req("[\"" + cat_img + "\"]", true), 1)[cat_img];
+  auto ref_cuda_dog
+      = extract_cls(make_req("[\"" + dog_img + "\"]", true), 1)[dog_img];
+  ASSERT_EQ(3U, ref_cuda_cat.size());
+  ASSERT_EQ(3U, ref_cuda_dog.size());
+#endif
+
+  ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
+  ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+  size_t free_before = 0, total_mem = 0;
+  ASSERT_EQ(cudaSuccess, cudaMemGetInfo(&free_before, &total_mem));
+
+  // 2. Drive 120 failing requests: previously leaked ~0.6 MiB/req (~72 MiB).
+  // Mixing [cat_img, corrupt_img] under USE_CUDA_CV also queues async GPU ops
+  // before throwing, exercising ScopedCudaStreamSync exception unwinding.
+  const std::vector<std::string> bad_payloads = {
+    "[\"" + missing_img + "\"]",
+    "[\"" + corrupt_img + "\"]",
+    "[\"" + cat_img + "\",\"" + corrupt_img + "\"]",
+  };
+
+  for (int i = 0; i < 120; ++i)
+    {
+      const std::string &data_json = bad_payloads[i % bad_payloads.size()];
+      bool use_cuda_cv = false;
+#ifdef USE_CUDA_CV
+      use_cuda_cv = (i % 2 == 1);
+#endif
+      JDoc ejd;
+      ASSERT_EQ(400, parse_status_code(japi.jrender(japi.service_predict(
+                                           make_req(data_json, use_cuda_cv))),
+                                       ejd));
+    }
+
+  ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+  ASSERT_EQ(cudaSuccess, cudaGetLastError());
+  size_t free_after = 0;
+  ASSERT_EQ(cudaSuccess, cudaMemGetInfo(&free_after, &total_mem));
+
+  const size_t leaked_bytes
+      = (free_before > free_after) ? (free_before - free_after) : 0;
+  const size_t max_allowed_delta = 16ULL * 1024ULL * 1024ULL;
+  EXPECT_LT(leaked_bytes, max_allowed_delta)
+      << "VRAM grew by " << (leaked_bytes / (1024.0 * 1024.0))
+      << " MiB across 120 failed predicts (expected ~0 MiB)";
+
+  // 3. Verify persistent stream recovery & exact numerical parity post-storm.
+  auto after_cpu = extract_cls(
+      make_req("[\"" + cat_img + "\",\"" + dog_img + "\"]", false), 2);
+  for (const auto &kv : ref_cpu)
+    ASSERT_NEAR(kv.second, after_cpu[cat_img][kv.first], 1e-5);
+
+#ifdef USE_CUDA_CV
+  auto after_cuda = extract_cls(
+      make_req("[\"" + cat_img + "\",\"" + dog_img + "\"]", true), 2);
+  ASSERT_EQ(1U, after_cuda.count(cat_img));
+  ASSERT_EQ(1U, after_cuda.count(dog_img));
+  for (const auto &kv : ref_cuda_cat)
+    ASSERT_NEAR(kv.second, after_cuda[cat_img][kv.first], 1e-5);
+  for (const auto &kv : ref_cuda_dog)
+    ASSERT_NEAR(kv.second, after_cuda[dog_img][kv.first], 1e-5);
+#endif
+
+  ASSERT_EQ(ok_str,
+            japi.jrender(japi.service_delete(sname, "{\"clear\":\"lib\"}")));
+}
+
+TEST(tensorrtapi, service_predict_invalid_gpuid_and_concurrent_reuse)
+{
+  TempTestRepo tmp_repo("./ut_trt_stream_conc_repo/");
+  std::vector<OnnxDim> in_dyn
+      = { { -1, "batch" }, { 3, "" }, { 16, "" }, { 16, "" } };
+  std::vector<OnnxDim> out_dyn = { { -1, "batch" }, { 3, "" } };
+  write_onnx(
+      tmp_repo.path + "net_tensorRT.onnx",
+      { make_node("GlobalAveragePool", "gap0", { "input" }, { "pooled" }),
+        make_node("Flatten", "flat0", { "pooled" }, { "prob" }) },
+      make_vi("input", in_dyn), make_vi("prob", out_dyn));
+
+  {
+    std::ofstream corresp(tmp_repo.path + "corresp.txt");
+    corresp << "0 ch0\n1 ch1\n2 ch2\n";
+  }
+
+  std::string missing_img = tmp_repo.path + "missing.png";
+  std::string cat_img = resnet_onnx_repo + "cat.jpg";
+  std::string dog_img = yolox_onnx_repo + "dog.jpg";
+
+  JsonAPI japi;
+  std::string sname = "onnx_stream_conc";
+  std::string jstr
+      = "{\"mllib\":\"tensorrt\",\"description\":\"stream conc test\","
+        "\"type\":\"supervised\",\"model\":{\"repository\":\""
+        + tmp_repo.path
+        + "\"},\"parameters\":{\"input\":{\"connector\":\"image\","
+          "\"height\":16,\"width\":16,\"rgb\":true,\"scale\":0.00392},"
+          "\"mllib\":{\"maxBatchSize\":4,\"maxWorkspaceSize\":64,"
+          "\"gpuid\":0,\"nclasses\":3}}}";
+  ASSERT_EQ(created_str, japi.jrender(japi.service_create(sname, jstr)));
+
+  auto make_req = [&](const std::string &img, int gpuid) {
+    return "{\"service\":\"" + sname
+           + "\",\"parameters\":{\"input\":{\"height\":16,\"width\":16,"
+             "\"rgb\":true,\"scale\":0.00392},\"mllib\":{\"gpuid\":"
+           + std::to_string(gpuid)
+           + "},\"output\":{\"best\":3,\"confidence_threshold\":0.0}},"
+             "\"data\":[\""
+           + img + "\"]}";
+  };
+
+  auto get_probs = [&](const std::string &req_json) {
+    JDoc pjd;
+    EXPECT_EQ(200, parse_status_code(
+                       japi.jrender(japi.service_predict(req_json)), pjd));
+    std::map<std::string, double> probs;
+    const auto &cls = pjd["body"]["predictions"][0]["classes"];
+    for (rapidjson::SizeType k = 0; k < cls.Size(); ++k)
+      probs[cls[k]["cat"].GetString()] = cls[k]["prob"].GetDouble();
+    return probs;
+  };
+
+  auto ref_cat = get_probs(make_req(cat_img, 0));
+  auto ref_dog = get_probs(make_req(dog_img, 0));
+  ASSERT_EQ(3U, ref_cat.size());
+  ASSERT_EQ(3U, ref_dog.size());
+
+  // 1. Invalid gpuid must fail cleanly without corrupting the persistent
+  // device-0 stream.
+  int dev_count = 0;
+  ASSERT_EQ(cudaSuccess, cudaGetDeviceCount(&dev_count));
+  {
+    JDoc ejd;
+    int code = parse_status_code(
+        japi.jrender(japi.service_predict(make_req(cat_img, dev_count + 10))),
+        ejd);
+    ASSERT_NE(200, code);
+    // Clear expected sticky cudaErrorInvalidDevice from invalid cudaSetDevice.
+    (void)cudaGetLastError();
+  }
+
+  auto after_bad_gpu = get_probs(make_req(cat_img, 0));
+  for (const auto &kv : ref_cat)
+    ASSERT_NEAR(kv.second, after_bad_gpu[kv.first], 1e-5);
+
+  // 2. Concurrent valid + invalid requests sharing the single persistent
+  // stream behind _net_mutex.
+  ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
+  ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+  size_t free_before = 0, total_mem = 0;
+  ASSERT_EQ(cudaSuccess, cudaMemGetInfo(&free_before, &total_mem));
+
+  std::atomic<int> failures{ 0 };
+  constexpr int kThreads = 8;
+  constexpr int kItersPerThread = 20;
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+
+  for (int t = 0; t < kThreads; ++t)
+    {
+      workers.emplace_back([&, t]() {
+        for (int i = 0; i < kItersPerThread; ++i)
+          {
+            int mode = (t + i) % 3;
+            if (mode == 2)
+              {
+                JDoc ejd;
+                std::string resp = japi.jrender(
+                    japi.service_predict(make_req(missing_img, 0)));
+                ejd.Parse<rapidjson::kParseNanAndInfFlag>(resp.c_str());
+                if (ejd.HasParseError()
+                    || ejd["status"]["code"].GetInt() != 400)
+                  ++failures;
+              }
+            else
+              {
+                const std::string &img = (mode == 0) ? cat_img : dog_img;
+                const auto &ref = (mode == 0) ? ref_cat : ref_dog;
+                JDoc pjd;
+                std::string resp
+                    = japi.jrender(japi.service_predict(make_req(img, 0)));
+                pjd.Parse<rapidjson::kParseNanAndInfFlag>(resp.c_str());
+                if (pjd.HasParseError()
+                    || pjd["status"]["code"].GetInt() != 200)
+                  {
+                    ++failures;
+                    continue;
+                  }
+                const auto &cls = pjd["body"]["predictions"][0]["classes"];
+                for (rapidjson::SizeType k = 0; k < cls.Size(); ++k)
+                  {
+                    auto it = ref.find(cls[k]["cat"].GetString());
+                    if (it == ref.end()
+                        || std::abs(it->second - cls[k]["prob"].GetDouble())
+                               > 1e-5)
+                      ++failures;
+                  }
+              }
+          }
+      });
+    }
+  for (auto &w : workers)
+    w.join();
+
+  ASSERT_EQ(0, failures.load());
+  ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+  ASSERT_EQ(cudaSuccess, cudaGetLastError());
+
+  size_t free_after = 0;
+  ASSERT_EQ(cudaSuccess, cudaMemGetInfo(&free_after, &total_mem));
+  const size_t leaked_bytes
+      = (free_before > free_after) ? (free_before - free_after) : 0;
+  EXPECT_LT(leaked_bytes, 16ULL * 1024ULL * 1024ULL);
+
+  ASSERT_EQ(ok_str,
+            japi.jrender(japi.service_delete(sname, "{\"clear\":\"lib\"}")));
+}
+
+TEST(tensorrtapi, service_recreate_stream_cleanup)
+{
+  TempTestRepo tmp_repo("./ut_trt_recreate_stream_repo/");
+  std::vector<OnnxDim> in_dyn
+      = { { -1, "batch" }, { 3, "" }, { 16, "" }, { 16, "" } };
+  std::vector<OnnxDim> out_dyn = { { -1, "batch" }, { 3, "" } };
+  write_onnx(
+      tmp_repo.path + "net_tensorRT.onnx",
+      { make_node("GlobalAveragePool", "gap0", { "input" }, { "pooled" }),
+        make_node("Flatten", "flat0", { "pooled" }, { "prob" }) },
+      make_vi("input", in_dyn), make_vi("prob", out_dyn));
+
+  {
+    std::ofstream corresp(tmp_repo.path + "corresp.txt");
+    corresp << "0 ch0\n1 ch1\n2 ch2\n";
+  }
+
+  std::string cat_img = resnet_onnx_repo + "cat.jpg";
+  std::string missing_img = tmp_repo.path + "missing.png";
+  std::string sname = "onnx_recreate_stream";
+  std::string cfg
+      = "{\"mllib\":\"tensorrt\",\"description\":\"recreate cleanup\","
+        "\"type\":\"supervised\",\"model\":{\"repository\":\""
+        + tmp_repo.path
+        + "\"},\"parameters\":{\"input\":{\"connector\":\"image\","
+          "\"height\":16,\"width\":16,\"rgb\":true,\"scale\":0.00392},"
+          "\"mllib\":{\"maxBatchSize\":2,\"maxWorkspaceSize\":64,"
+          "\"gpuid\":0,\"nclasses\":3}}}";
+  std::string valid_req
+      = "{\"service\":\"" + sname
+        + "\",\"parameters\":{\"input\":{\"height\":16,\"width\":16,"
+          "\"rgb\":true,\"scale\":0.00392},\"output\":{\"best\":1}},"
+          "\"data\":[\""
+        + cat_img + "\"]}";
+  std::string bad_req
+      = "{\"service\":\"" + sname
+        + "\",\"parameters\":{\"input\":{\"height\":16,\"width\":16}},"
+          "\"data\":[\""
+        + missing_img + "\"]}";
+
+  JsonAPI japi;
+  JDoc jd;
+
+  // Build & cache engine once so subsequent cycles test teardown/reload speed
+  // and ~TensorRTLib() stream destruction.
+  ASSERT_EQ(created_str, japi.jrender(japi.service_create(sname, cfg)));
+  ASSERT_EQ(200, parse_status_code(
+                     japi.jrender(japi.service_predict(valid_req)), jd));
+  ASSERT_EQ(ok_str, japi.jrender(japi.service_delete(sname, "{}")));
+
+  ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
+  ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+  size_t free_before = 0, total_mem = 0;
+  ASSERT_EQ(cudaSuccess, cudaMemGetInfo(&free_before, &total_mem));
+
+  for (int i = 0; i < 20; ++i)
+    {
+      ASSERT_EQ(created_str, japi.jrender(japi.service_create(sname, cfg)));
+      ASSERT_EQ(200, parse_status_code(
+                         japi.jrender(japi.service_predict(valid_req)), jd));
+      ASSERT_EQ(400, parse_status_code(
+                         japi.jrender(japi.service_predict(bad_req)), jd));
+      ASSERT_EQ(ok_str, japi.jrender(japi.service_delete(sname, "{}")));
+    }
+
+  ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+  ASSERT_EQ(cudaSuccess, cudaGetLastError());
+  size_t free_after = 0;
+  ASSERT_EQ(cudaSuccess, cudaMemGetInfo(&free_after, &total_mem));
+
+  const size_t leaked_bytes
+      = (free_before > free_after) ? (free_before - free_after) : 0;
+  EXPECT_LT(leaked_bytes, 16ULL * 1024ULL * 1024ULL);
+}
+
+TEST(tensorrtapi, tensorrtlib_move_transfers_cuda_stream)
+{
+  ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
+  cudaStream_t raw_stream = nullptr;
+  ASSERT_EQ(cudaSuccess, cudaStreamCreate(&raw_stream));
+
+  int destroy_count = 0;
+  {
+    using TRTLib = TensorRTLib<ImgTensorRTInputFileConn, SupervisedOutput,
+                               TensorRTModel>;
+    std::unique_ptr<TRTLib> moved_to;
+    {
+      TRTLib moved_from(TensorRTModel("./ut_trt_move_dummy"));
+      moved_from._cstream = CudaStreamPtr(raw_stream, [&](cudaStream_t s) {
+        if (s != nullptr)
+          {
+            ++destroy_count;
+            cudaStreamSynchronize(s);
+            cudaStreamDestroy(s);
+          }
+      });
+      moved_from._cstream_gpuid = 0;
+
+      moved_to = std::make_unique<TRTLib>(std::move(moved_from));
+      EXPECT_EQ(nullptr, moved_from._cstream.get());
+      EXPECT_EQ(-1, moved_from._cstream_gpuid);
+      EXPECT_EQ(raw_stream, moved_to->_cstream.get());
+      EXPECT_EQ(0, moved_to->_cstream_gpuid);
+    }
+
+    // Destroying moved_from must not destroy the stream owned by moved_to.
+    ASSERT_EQ(0, destroy_count);
+    ASSERT_EQ(cudaSuccess, cudaStreamQuery(raw_stream));
+  }
+
+  // Destroying moved_to must release the stream exactly once.
+  ASSERT_EQ(1, destroy_count);
+  ASSERT_EQ(cudaSuccess, cudaGetLastError());
 }

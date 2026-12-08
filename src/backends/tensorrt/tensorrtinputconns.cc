@@ -202,7 +202,7 @@ namespace dd
     _masks_cuda = input_dto->_masks_cuda;
 #endif
 
-    _batch_size = this->_images.size();
+    _batch_size = static_cast<int>(img_count);
     _batch_index = 0;
   }
 
