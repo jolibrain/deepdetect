@@ -124,6 +124,46 @@ namespace dd
     return false;
   }
 
+  static CudaStreamPtr make_cuda_stream(int gpuid)
+  {
+    cudaError_t err = cudaSetDevice(gpuid);
+    if (err != cudaSuccess)
+      {
+        throw MLLibInternalException(std::string("cudaSetDevice failed: ")
+                                     + cudaGetErrorString(err));
+      }
+    cudaStream_t raw_stream = nullptr;
+    err = cudaStreamCreate(&raw_stream);
+    if (err != cudaSuccess)
+      {
+        throw MLLibInternalException(std::string("cudaStreamCreate failed: ")
+                                     + cudaGetErrorString(err));
+      }
+    return CudaStreamPtr(raw_stream, [gpuid](cudaStream_t s) {
+      if (s != nullptr)
+        {
+          cudaSetDevice(gpuid);
+          cudaStreamSynchronize(s);
+          cudaStreamDestroy(s);
+        }
+    });
+  }
+
+  struct ScopedCudaStreamSync
+  {
+    cudaStream_t stream = nullptr;
+    explicit ScopedCudaStreamSync(cudaStream_t s) : stream(s)
+    {
+    }
+    ~ScopedCudaStreamSync()
+    {
+      if (stream != nullptr)
+        cudaStreamSynchronize(stream);
+    }
+    ScopedCudaStreamSync(const ScopedCudaStreamSync &) = delete;
+    ScopedCudaStreamSync &operator=(const ScopedCudaStreamSync &) = delete;
+  };
+
   // Replacement function for platformHasFastFp16()
   bool platformHasFastFp16()
   {
@@ -251,6 +291,9 @@ namespace dd
     _context = tl._context;
     _builderc = tl._builderc;
     _runtime = tl._runtime;
+    _cstream = std::move(tl._cstream);
+    _cstream_gpuid = tl._cstream_gpuid;
+    tl._cstream_gpuid = -1;
   }
 
   template <class TInputConnectorStrategy, class TOutputConnectorStrategy,
@@ -260,6 +303,7 @@ namespace dd
   {
     // Delete objects in the correct order
     //_calibrator = nullptr;
+    _cstream = nullptr;
     _context = nullptr;
     _engine = nullptr;
     _builderc = nullptr;
@@ -1223,8 +1267,13 @@ namespace dd
       }
 
     cudaSetDevice(_gpuid);
-    cudaStream_t cstream;
-    cudaStreamCreate(&cstream);
+    if (!_cstream || _cstream_gpuid != _gpuid)
+      {
+        _cstream = make_cuda_stream(_gpuid);
+        _cstream_gpuid = _gpuid;
+      }
+    cudaStream_t cstream = _cstream.get();
+    ScopedCudaStreamSync stream_sync(cstream);
 
     TOutputConnectorStrategy tout(this->_outputc);
     this->_stats.transform_start();
@@ -1658,8 +1707,6 @@ namespace dd
           }
         idoffset += num_processed;
       }
-
-    cudaStreamDestroy(cstream);
 
     oatpp::Object<DTO::PredictBody> out_dto;
     OutputConnectorConfig conf;
