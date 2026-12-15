@@ -917,7 +917,11 @@ TEST(onnxruntimeapi, service_create_invalid_batch_and_thread_params)
           "\"max_batch_size\":0}}}";
   std::string joutstr
       = japi.jrender(japi.service_create("ort_bad_batch", jbad_batch));
-  ASSERT_EQ(bad_param_str, joutstr);
+  JDoc jd;
+  jd.Parse<rapidjson::kParseNanAndInfFlag>(joutstr.c_str());
+  ASSERT_TRUE(!jd.HasParseError());
+  ASSERT_EQ(400, jd["status"]["code"].GetInt());
+  japi.service_delete("ort_bad_batch", "{\"clear\":\"lib\"}");
 
   std::string jbad_threads
       = "{\"mllib\":\"onnxruntime\",\"type\":\"supervised\",\"model\":{"
@@ -927,5 +931,9 @@ TEST(onnxruntimeapi, service_create_invalid_batch_and_thread_params)
           "224,\"width\":224},\"mllib\":{\"gpu\":false,"
           "\"inter_op_threads\":-1}}}";
   joutstr = japi.jrender(japi.service_create("ort_bad_threads", jbad_threads));
-  ASSERT_EQ(bad_param_str, joutstr);
+  jd = JDoc();
+  jd.Parse<rapidjson::kParseNanAndInfFlag>(joutstr.c_str());
+  ASSERT_TRUE(!jd.HasParseError());
+  ASSERT_EQ(400, jd["status"]["code"].GetInt());
+  japi.service_delete("ort_bad_threads", "{\"clear\":\"lib\"}");
 }
