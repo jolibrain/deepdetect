@@ -24,6 +24,7 @@ option(BUILD_SPDLOG "build SPDLOG instead of using system library" ON)
 option(BUILD_PROTOBUF "build PROTOBUF instead of using system library" ON)
 option(USE_BOOST_BACKTRACE "use boost backtrace" ON)
 option(USE_OPENMP "use OpenMP" ON)
+option(USE_ONNXRUNTIME "use ONNX Runtime backend" OFF)
 
 set(TORCH_LOCATION "" CACHE PATH
   "Deprecated LibTorch prefix; use Torch_DIR or CMAKE_PREFIX_PATH")
@@ -312,7 +313,7 @@ if (BUILD_SPDLOG)
         URL https://github.com/gabime/spdlog/archive/refs/tags/v1.15.3.tar.gz
         URL_HASH SHA256=15a04e69c222eb6c01094b5c7ff8a249b36bb22788d72519646fb85feb267e67
         BUILD_IN_SOURCE true
-        CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/spdlog/build -DCMAKE_POSITION_INDEPENDENT_CODE=ON 
+        CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/spdlog/build -DCMAKE_POSITION_INDEPENDENT_CODE=ON
     )
     set(SPDLOG_LIB_DEPS ${CMAKE_BINARY_DIR}/spdlog/build/lib/libspdlog.a)
     set(SPDLOG_LIB_DIR ${CMAKE_BINARY_DIR}/spdlog/build/lib)
@@ -355,6 +356,7 @@ endif()
 option(USE_TORCH_CPU_ONLY "use TORCH without CUDA" OFF)
 option(USE_DLIB_CPU_ONLY "use DLIB without CUDA" OFF)
 option(USE_FAISS_CPU_ONLY "use FAISS without CUDA" OFF)
+option(USE_ONNXRUNTIME_CPU_ONLY "use ONNX Runtime without CUDA" OFF)
 
 # Dlib AVX option
 option(USE_DLIB_AVX "build dlib with AVX enabled" OFF)
@@ -363,6 +365,7 @@ if (USE_CPU_ONLY)
   set(USE_DLIB_CPU_ONLY ON)
   set(USE_TORCH_CPU_ONLY ON)
   set(USE_FAISS_CPU_ONLY ON)
+  set(USE_ONNXRUNTIME_CPU_ONLY ON)
   set(USE_CUDNN OFF)
 else()
   include(cmake/Cuda.cmake) # cuda + cudnn
@@ -381,6 +384,9 @@ if (NOT APPLE AND NOT CUDA_FOUND)
   endif()
   if (USE_TORCH AND NOT USE_TORCH_CPU_ONLY)
       message(FATAL, "USE_TORCH=ON needs CUDA installed")
+  endif()
+  if (USE_ONNXRUNTIME AND NOT USE_ONNXRUNTIME_CPU_ONLY)
+      message(FATAL_ERROR "USE_ONNXRUNTIME=ON needs CUDA installed unless USE_ONNXRUNTIME_CPU_ONLY=ON is set")
   endif()
   if (USE_FAISS AND NOT USE_FAISS_CPU_ONLY)
       message(FATAL, "USE_FAISS=ON needs CUDA installed")
@@ -763,7 +769,7 @@ if (USE_TORCH)
         GIT_CONFIG advice.detachedHead=false
         UPDATE_DISCONNECTED 1
         PATCH_COMMAND "" test -f ${PYTORCH_COMPLETE} && echo Skipping || git apply ${PYTORCH_PATCHES} && echo Applying ${PYTORCH_PATCHES}
-CONFIGURE_COMMAND ""
+        CONFIGURE_COMMAND ""
         BUILD_COMMAND ""
         COMMAND test -f ${PYTORCH_COMPLETE} && echo Skipping || ${CMAKE_COMMAND} -E env PATH=${PROTOBUF_LIB_DIR}:${PROTOBUF_INCLUDE_DIR}:$ENV{PATH} BUILD_CUSTOM_PROTOBUF=0 BUILD_TEST=0 USE_MPS=${PYTORCH_USE_MPS} USE_DDLOG=1 USE_TENSORRT=0 "CMAKE_CXX_FLAGS=-isystem ${SPDLOG_INCLUDE_DIR} -isystem ${PROTOBUF_INCLUDE_DIR}" "CMAKE_CUDA_FLAGS=-isystem ${SPDLOG_INCLUDE_DIR} -isystem ${PROTOBUF_INCLUDE_DIR}" CMAKE_PREFIX_PATH="${PROTOBUF_LIB_DIR}/cmake" MAX_JOBS=8 python3 ../pytorch/tools/build_libtorch.py
         INSTALL_COMMAND ""
@@ -786,7 +792,7 @@ CONFIGURE_COMMAND ""
         GIT_CONFIG advice.detachedHead=false
         UPDATE_DISCONNECTED 1
         PATCH_COMMAND "" test -f ${PYTORCH_COMPLETE} && echo Skipping || git apply ${PYTORCH_PATCHES} && echo Applying ${PYTORCH_PATCHES}
-CONFIGURE_COMMAND ""
+        CONFIGURE_COMMAND ""
         BUILD_COMMAND ""
         COMMAND test -f ${PYTORCH_COMPLETE} && echo Skipping || sh ${CMAKE_BINARY_DIR}/build_pytorch.sh
         INSTALL_COMMAND ""
@@ -899,6 +905,63 @@ else()
   set(FMT_LIB_DIR ${CMAKE_BINARY_DIR}/fmt/src/fmt/lib)
 endif()
 
+# ONNX Runtime
+if (USE_ONNXRUNTIME)
+    message(STATUS "Configuring ONNX Runtime")
+    add_definitions(-DUSE_ONNXRUNTIME)
+    if (USE_ONNXRUNTIME_CPU_ONLY)
+        add_definitions(-DUSE_ONNXRUNTIME_CPU_ONLY)
+    endif()
+
+    set(ORT_VERSION "1.32.0")
+    set(ONNXRUNTIME_VERSION ${ORT_VERSION})
+
+    # 1. Determine the exact tarball name and file extension
+    if (APPLE)
+        set(ORT_TAR_DIR "onnxruntime-osx-arm64-${ORT_VERSION}")
+        set(ORT_URL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/${ORT_TAR_DIR}.tgz")
+        set(ORT_EXT "dylib")
+    elseif (USE_ONNXRUNTIME_CPU_ONLY)
+        set(ORT_TAR_DIR "onnxruntime-linux-x64-${ORT_VERSION}")
+        set(ORT_URL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/${ORT_TAR_DIR}.tgz")
+        set(ORT_EXT "so")
+    else()
+        if (CUDA_VERSION MATCHES "^12\\.")
+            set(ORT_CUDA_SUFFIX "_cuda12")
+        elseif (CUDA_VERSION MATCHES "^13\\.")
+            set(ORT_CUDA_SUFFIX "_cuda13")
+        else()
+            message(FATAL_ERROR "ONNX Runtime requires CUDA 12 or 13. Found CUDA ${CUDA_VERSION}.")
+        endif()
+        set(ORT_TAR_DIR "onnxruntime-linux-x64-gpu${ORT_CUDA_SUFFIX}-${ORT_VERSION}")
+        set(ORT_URL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/${ORT_TAR_DIR}.tgz")
+        set(ORT_EXT "so")
+    endif()
+
+    message(STATUS "Downloading ONNX Runtime from: ${ORT_URL}")
+
+    # 2. Download and extract
+    ExternalProject_Add(
+            onnxruntime
+            PREFIX onnxruntime
+            URL ${ORT_URL}
+            CONFIGURE_COMMAND ""
+            BUILD_COMMAND ""
+            INSTALL_COMMAND ""
+    )
+
+    # 3. Path into the extracted folder
+    set(ONNXRUNTIME_INC_DIR ${CMAKE_BINARY_DIR}/onnxruntime/src/onnxruntime/include)
+    set(ONNXRUNTIME_LIB_DIR ${CMAKE_BINARY_DIR}/onnxruntime/src/onnxruntime/lib)
+
+    # 4. Wrap the raw library files into CMake IMPORTED targets
+    add_library(ort_main SHARED IMPORTED)
+    set_target_properties(ort_main PROPERTIES IMPORTED_LOCATION ${ONNXRUNTIME_LIB_DIR}/libonnxruntime.${ORT_EXT})
+    add_dependencies(ort_main onnxruntime) # Wait for download before linking
+
+    set(ONNXRUNTIME_LIB_DEPS ort_main)
+endif()
+
 if (USE_TSNE)
   message(STATUS "Configuring T-SNE")
   add_definitions(-DUSE_TSNE)
@@ -914,7 +977,7 @@ if (USE_TSNE)
    )
   set(TSNE_INC_DIR ${CMAKE_BINARY_DIR}/Multicore-TSNE/src/Multicore-TSNE/multicore_tsne)
   set(TSNE_LIB_DIR ${CMAKE_BINARY_DIR}/Multicore-TSNE/src/Multicore-TSNE-build)
-    
+
 endif()
 
 if (USE_TENSORRT)
@@ -1179,6 +1242,7 @@ include_directories(
     ${TSNE_INC_DIR}
     ${TORCH_INC_DIR}
     ${FMT_INC_DIR}
+    ${ONNXRUNTIME_INC_DIR}
 )
 include_directories(BEFORE SYSTEM ${PROTOBUF_INCLUDE_DIR})
 include_directories(
@@ -1203,6 +1267,7 @@ set(COMMON_INCLUDE_DIRS
     ${TSNE_INC_DIR}
     ${TORCH_INC_DIR}
     ${TENSORRT_INC_DIR}
+    ${ONNXRUNTIME_INC_DIR}
 
     ${CMAKE_SOURCE_DIR}/backends/dlib
     ${CMAKE_SOURCE_DIR}/backends/tsne
@@ -1218,6 +1283,7 @@ set(COMMON_LINK_DIRS
     ${TSNE_LIB_DIR}
     ${FAISS_LIB_DIR}
     ${TORCH_LIB_DIR}
+    ${ONNXRUNTIME_LIB_DIR}
 )
 
 set(COMMON_LINK_LIBS
@@ -1230,6 +1296,7 @@ set(COMMON_LINK_LIBS
     ${NCNN_LIB_DEPS}
     ${FAISS_LIB_DEPS}
     ${TORCH_LIB_DEPS}
+    ${ONNXRUNTIME_LIB_DEPS}
 )
 if (USE_HDF5)
     find_library(HDF5_LIBRARY NAMES hdf5_cpp hdf5_serial_cpp)
@@ -1379,6 +1446,8 @@ message(STATUS "USE_SIMSEARCH:         ${USE_SIMSEARCH}")
 message(STATUS "USE_NCNN:              ${USE_NCNN}")
 message(STATUS "USE_HDF5:              ${USE_HDF5}")
 message(STATUS "USE_TENSORRT:          ${USE_TENSORRT}")
+message(STATUS "USE_ONNXRUNTIME:       ${USE_ONNXRUNTIME}")
+message(STATUS "USE_ONNXRUNTIME_CPU_ONLY:   ${USE_ONNXRUNTIME_CPU_ONLY}")
 message(STATUS "USE_DLIB:              ${USE_DLIB}")
 message(STATUS "USE_DLIB_CPU_ONLY:     ${USE_DLIB_CPU_ONLY}")
 message(STATUS "USE_DLIB_AVX:          ${USE_DLIB_AVX}")
