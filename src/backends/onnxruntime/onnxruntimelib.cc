@@ -62,8 +62,6 @@ namespace dd
         _session(std::move(other._session)),
         _input_node_names(std::move(other._input_node_names)),
         _output_node_names(std::move(other._output_node_names)),
-        _input_node_names_ptr(std::move(other._input_node_names_ptr)),
-        _output_node_names_ptr(std::move(other._output_node_names_ptr)),
         _input_dims(std::move(other._input_dims)),
         _output_dims(std::move(other._output_dims))
   {
@@ -79,6 +77,12 @@ namespace dd
     this->_timeserie = other._timeserie;
     this->_concurrent_predict = other._concurrent_predict;
     this->_extract_layer = other._extract_layer;
+    other._input_node_names_ptr.clear();
+    other._output_node_names_ptr.clear();
+    for (const auto &name : this->_input_node_names)
+      this->_input_node_names_ptr.push_back(name.c_str());
+    for (const auto &name : this->_output_node_names)
+      this->_output_node_names_ptr.push_back(name.c_str());
   }
 
   template <class TInputConnectorStrategy, class TOutputConnectorStrategy,
@@ -110,6 +114,11 @@ namespace dd
       this->_max_batch_size = ad.get("max_batch_size").get<int>();
     else if (ad.has("maxBatchSize"))
       this->_max_batch_size = ad.get("maxBatchSize").get<int>();
+    if (this->_max_batch_size <= 0)
+      {
+        this->_logger->error("max_batch_size must be positive");
+        throw MLLibBadParamException("max_batch_size must be positive");
+      }
     if (ad.has("concurrent_predict"))
       this->_concurrent_predict = ad.get("concurrent_predict").get<bool>();
     if (ad.has("extract_layer"))
@@ -162,8 +171,10 @@ namespace dd
               "Unknown ort_log_level '{}'. Defaulting to warning.", level_str);
       }
     _env_ptr = std::make_unique<Ort::Env>(log_level, "DeepDetect_ORT");
+    _env_ptr->DisableTelemetryEvents();
 
     _session_options = Ort::SessionOptions();
+    _session_options.SetLogSeverityLevel(static_cast<int>(log_level));
     // Default to 1 for GPU safety, but allow CPU-only users to scale up
     int intra_op_threads = 1;
     if (ad.has("intra_op_threads"))
@@ -254,6 +265,12 @@ namespace dd
     if (ad.has("inter_op_threads"))
       {
         int inter_threads = ad.get("inter_op_threads").get<int>();
+        if (inter_threads < 0)
+          {
+            this->_logger->error("inter_op_threads cannot be negative");
+            throw MLLibBadParamException(
+                "inter_op_threads cannot be negative");
+          }
         _session_options.SetInterOpNumThreads(inter_threads);
       }
 
@@ -448,8 +465,13 @@ namespace dd
             if (ad.has("gpu_mem_limit"))
               {
                 int mb_limit = ad.get("gpu_mem_limit").get<int>();
-                size_t meg = 1 << 20;
-                size_t bytes_limit = mb_limit * meg;
+                if (mb_limit <= 0)
+                  {
+                    this->_logger->error("gpu_mem_limit must be positive");
+                    throw MLLibBadParamException(
+                        "gpu_mem_limit must be positive");
+                  }
+                size_t bytes_limit = static_cast<size_t>(mb_limit) << 20;
                 gpu_mem_str = std::to_string(bytes_limit);
                 keys.push_back("gpu_mem_limit");
                 values.push_back(gpu_mem_str.c_str());
@@ -641,7 +663,8 @@ namespace dd
 
     TInputConnectorStrategy inputc(this->_inputc);
 
-#if !defined(APPLE) && !defined(USE_ONNXRUNTIME_CPU_ONLY)
+#if defined(USE_CUDA_CV) && !defined(APPLE)                                   \
+    && !defined(USE_ONNXRUNTIME_CPU_ONLY)
     if (this->_gpu)
       {
         if (cudaSetDevice(this->_gpuid) != cudaSuccess)
@@ -651,11 +674,9 @@ namespace dd
           throw MLLibInternalException(
               "ONNX Runtime: Failed to create CUDA stream");
         cuda_guard.has_stream = true;
-#ifdef USE_CUDA_CV
         cv_stream = std::make_unique<cv::cuda::Stream>(
             cv::cuda::StreamAccessor::wrapStream(cuda_guard.stream));
         inputc._cuda_stream = cv_stream.get();
-#endif
       }
 #endif
 
@@ -677,6 +698,9 @@ namespace dd
         if (_input_dims.size() != 4)
           throw MLLibBadParamException(
               "ONNX image input must have NCHW layout");
+        if (_input_dims[0] > 0 && batch_size > _input_dims[0])
+          throw MLLibBadParamException(
+              "Batch size exceeds static ONNX model batch dimension");
         size_t input_tensor_size = batch_size;
         for (size_t i = 0; i < shape.size(); ++i)
           {
@@ -715,7 +739,7 @@ namespace dd
         Ort::Value input_tensor{ nullptr };
 
 #if !defined(APPLE) && !defined(USE_ONNXRUNTIME_CPU_ONLY)
-        if (this->_gpu)
+        if (cuda_guard.has_stream)
           {
             cudaStreamSynchronize(cuda_guard.stream);
           }
@@ -734,7 +758,7 @@ namespace dd
 #endif
           {
             Ort::MemoryInfo mem_info = Ort::MemoryInfo::CreateCpu(
-                OrtArenaAllocator, OrtMemTypeDefault);
+                OrtDeviceAllocator, OrtMemTypeDefault);
             input_tensor = Ort::Value::CreateTensor<float>(
                 mem_info, inputc.data(), input_tensor_size, input_shape.data(),
                 input_shape.size());
@@ -763,15 +787,8 @@ namespace dd
                 this->_logger->info(
                     "ONNX Runtime: 0 objects detected (caught empty tensor). "
                     "Returning empty prediction.");
-                OutputConnectorConfig conf;
-                conf._nclasses = this->_nclasses;
-                if (is_bbox)
-                  conf._has_bbox = true;
-
                 if (extract_layer.empty())
                   {
-                    TOutputConnectorStrategy tout(this->_outputc);
-                    std::vector<APIData> empty_vrad;
                     for (int b = 0; b < batch_size; ++b)
                       {
                         APIData rad;
@@ -781,21 +798,21 @@ namespace dd
                         rad.add("cats", std::vector<std::string>());
                         if (is_bbox)
                           rad.add("bboxes", std::vector<APIData>());
-                        empty_vrad.push_back(rad);
+                        vrad.push_back(rad);
                       }
-                    tout.add_results(empty_vrad);
-                    return tout.finalize(
-                        predict_dto->parameters->output, conf,
-                        static_cast<MLModel *>(&this->_mlmodel));
                   }
                 else
                   {
-                    UnsupervisedOutput unsupo;
-                    unsupo.set_results(std::vector<UnsupervisedResult>());
-                    return unsupo.finalize(
-                        predict_dto->parameters->output, conf,
-                        static_cast<MLModel *>(&this->_mlmodel));
+                    for (int b = 0; b < batch_size; ++b)
+                      {
+                        UnsupervisedResult result;
+                        result._uri = inputc._ids.at(idoffset + b);
+                        result._loss = 0.0;
+                        unsup_results.push_back(std::move(result));
+                      }
                   }
+                idoffset += batch_size;
+                continue;
               }
             this->_logger->error(
                 "Inference execution failed in ONNX Runtime: {}", err_msg);
@@ -873,6 +890,20 @@ namespace dd
                             = output_tensors[t]
                                   .template GetTensorMutableData<int64_t>();
                         int64_t *batch_start
+                            = out_data + (b * elements_per_batch);
+                        for (size_t i = 0; i < elements_per_batch; ++i)
+                          {
+                            result._vals.push_back(
+                                static_cast<double>(batch_start[i]));
+                          }
+                      }
+                    // Handle 32-bit integers (e.g., keep_count)
+                    else if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32)
+                      {
+                        int32_t *out_data
+                            = output_tensors[t]
+                                  .template GetTensorMutableData<int32_t>();
+                        int32_t *batch_start
                             = out_data + (b * elements_per_batch);
                         for (size_t i = 0; i < elements_per_batch; ++i)
                           {
@@ -959,6 +990,57 @@ namespace dd
                   max_dets = (out_shape.size() >= 2) ? out_shape[1] : 100;
               }
 
+            std::vector<size_t> keep_counts(batch_size, max_dets);
+            if (this->_template != "yolox")
+              {
+                for (size_t idx = 1; idx < _output_node_names.size()
+                                     && idx < output_tensors.size();
+                     ++idx)
+                  {
+                    if (_output_node_names[idx] != "keep_count")
+                      continue;
+                    if (!output_tensors[idx].IsTensor())
+                      throw MLLibBadParamException(
+                          "ONNX keep_count output must be a tensor");
+                    auto kc_info
+                        = output_tensors[idx].GetTensorTypeAndShapeInfo();
+                    auto kc_dims = kc_info.GetShape();
+                    if (kc_dims.empty() || kc_dims.front() != batch_size
+                        || kc_info.GetElementCount()
+                               != static_cast<size_t>(batch_size))
+                      throw MLLibBadParamException(
+                          "ONNX keep_count shape must be [batch] or "
+                          "[batch, 1]");
+                    auto kc_type = kc_info.GetElementType();
+                    if (kc_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32)
+                      {
+                        const int32_t *kc_data
+                            = output_tensors[idx]
+                                  .template GetTensorData<int32_t>();
+                        for (int b = 0; b < batch_size; ++b)
+                          keep_counts[b] = std::min(
+                              max_dets, static_cast<size_t>(
+                                            std::max<int32_t>(0, kc_data[b])));
+                      }
+                    else if (kc_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
+                      {
+                        const int64_t *kc_data
+                            = output_tensors[idx]
+                                  .template GetTensorData<int64_t>();
+                        for (int b = 0; b < batch_size; ++b)
+                          keep_counts[b] = std::min(
+                              max_dets, static_cast<size_t>(
+                                            std::max<int64_t>(0, kc_data[b])));
+                      }
+                    else
+                      {
+                        throw MLLibBadParamException(
+                            "ONNX keep_count output must be int32 or int64");
+                      }
+                    break;
+                  }
+              }
+
             for (int b = 0; b < batch_size; ++b)
               {
                 APIData rad;
@@ -973,7 +1055,14 @@ namespace dd
                 int orig_w = target_width;
                 int orig_h = target_height;
 
-                if (inputc._imgs_size.find(img_id) != inputc._imgs_size.end())
+                const size_t img_idx = static_cast<size_t>(idoffset + b);
+                if (img_idx < inputc._images_size.size())
+                  {
+                    orig_h = inputc._images_size[img_idx].first;
+                    orig_w = inputc._images_size[img_idx].second;
+                  }
+                else if (inputc._imgs_size.find(img_id)
+                         != inputc._imgs_size.end())
                   {
                     orig_h = inputc._imgs_size[img_id].first;
                     orig_w = inputc._imgs_size[img_id].second;
@@ -1019,7 +1108,7 @@ namespace dd
                   }
                 else
                   {
-                    for (size_t d = 0; d < max_dets; ++d)
+                    for (size_t d = 0; d < keep_counts[b]; ++d)
                       {
                         if (!this->_need_nms && best_bbox > 0
                             && bboxes.size() >= static_cast<size_t>(best_bbox))

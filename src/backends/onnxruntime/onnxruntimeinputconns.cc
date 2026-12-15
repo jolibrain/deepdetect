@@ -32,7 +32,6 @@ namespace dd
 {
   void ImgONNXRuntimeInputFileConn::CVMatToORTBuffer(cv::Mat &img, int i)
   {
-    cv::Mat converted;
     int channels = img.channels();
 
     if (_has_mean_scalar && _mean.size() != size_t(channels))
@@ -45,22 +44,26 @@ namespace dd
           "std vector must match the number of channels ("
           + std::to_string(channels) + ")");
 
-    img.convertTo(converted, CV_32F);
-    size_t offset = size_t(i) * converted.total() * channels;
+    for (double s : _std)
+      if (s == 0.0)
+        throw InputConnectorBadParamException("std values must be non-zero");
+
+    const size_t plane = img.total();
+    float *dst_base = _buf.data() + size_t(i) * plane * size_t(channels);
+    std::vector<cv::Mat> ch_mats;
+    if (channels > 1)
+      cv::split(img, ch_mats);
+
     for (int c = 0; c < channels; ++c)
-      for (int h = 0; h < converted.rows; ++h)
-        {
-          const float *row = converted.ptr<float>(h);
-          for (int w = 0; w < converted.cols; ++w)
-            {
-              float value = _scale * row[size_t(w) * channels + c];
-              if (_has_mean_scalar)
-                value -= _mean[c];
-              if (!_std.empty())
-                value /= _std[c];
-              _buf[offset++] = value;
-            }
-        }
+      {
+        const double inv_std = _std.empty() ? 1.0 : (1.0 / _std[c]);
+        const double alpha = _scale * inv_std;
+        const double beta = (_has_mean_scalar ? -_mean[c] : 0.0) * inv_std;
+        cv::Mat dst_plane(img.rows, img.cols, CV_32F,
+                          dst_base + size_t(c) * plane);
+        const cv::Mat &src_plane = (channels > 1) ? ch_mats[c] : img;
+        src_plane.convertTo(dst_plane, CV_32F, alpha, beta);
+      }
   }
 
 #ifdef USE_CUDA_CV
@@ -85,6 +88,10 @@ namespace dd
       throw InputConnectorBadParamException(
           "std vector must match the number of channels ("
           + std::to_string(channels) + ")");
+
+    for (double s : _std)
+      if (s == 0.0)
+        throw InputConnectorBadParamException("std values must be non-zero");
 
     img.convertTo(converted, CV_32F, 1.0, 0.0, *_cuda_stream);
 
@@ -136,6 +143,7 @@ namespace dd
 #endif
               this->_images.size();
 
+    _imgs_size.clear();
     for (size_t i = 0; i < img_count; i++)
       {
         if (set_ids)
@@ -150,18 +158,17 @@ namespace dd
   std::array<int, 3>
   ImgONNXRuntimeInputFileConn::batch_shape(int batch_size) const
   {
-    auto shape_at = [&](int index) -> std::array<int, 3>
-      {
+    auto shape_at = [&](int index) -> std::array<int, 3> {
 #ifdef USE_CUDA_CV
-        if (_cuda)
-          {
-            const auto &img = _cuda_images.at(index);
-            return { img.channels(), img.rows, img.cols };
-          }
+      if (_cuda)
+        {
+          const auto &img = _cuda_images.at(index);
+          return { img.channels(), img.rows, img.cols };
+        }
 #endif
-        const auto &img = _images.at(index);
-        return { img.channels(), img.rows, img.cols };
-      };
+      const auto &img = _images.at(index);
+      return { img.channels(), img.rows, img.cols };
+    };
     const auto shape = shape_at(_batch_index);
     if (shape[1] <= 0 || shape[2] <= 0)
       throw InputConnectorBadParamException("Empty transformed input image");

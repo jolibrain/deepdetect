@@ -624,3 +624,308 @@ TEST(onnxruntimeapi, service_predict_profiling)
   // 6. Clean up the file so it doesn't pollute the test environment
   fileops::remove_file(".", fileops::shortname(profile_file));
 }
+
+namespace
+{
+  std::string ort_test_varint(uint64_t v)
+  {
+    std::string out;
+    while (v >= 0x80)
+      {
+        out.push_back(static_cast<char>((v & 0x7f) | 0x80));
+        v >>= 7;
+      }
+    out.push_back(static_cast<char>(v));
+    return out;
+  }
+
+  std::string ort_test_fvarint(uint32_t field_no, uint64_t v)
+  {
+    return ort_test_varint(static_cast<uint64_t>(field_no) << 3)
+           + ort_test_varint(v);
+  }
+
+  std::string ort_test_fbytes(uint32_t field_no, const std::string &payload)
+  {
+    return ort_test_varint((static_cast<uint64_t>(field_no) << 3) | 2ULL)
+           + ort_test_varint(payload.size()) + payload;
+  }
+
+  std::string ort_test_value_info(const std::string &name, uint32_t elem_type,
+                                  const std::string &sym_dim0,
+                                  const std::vector<int64_t> &fixed_dims)
+  {
+    std::string shape;
+    if (!sym_dim0.empty())
+      shape += ort_test_fbytes(1, ort_test_fbytes(2, sym_dim0));
+    for (int64_t d : fixed_dims)
+      shape
+          += ort_test_fbytes(1, ort_test_fvarint(1, static_cast<uint64_t>(d)));
+    std::string tensor_type
+        = ort_test_fvarint(1, elem_type) + ort_test_fbytes(2, shape);
+    return ort_test_fbytes(1, name)
+           + ort_test_fbytes(2, ort_test_fbytes(1, tensor_type));
+  }
+
+  std::string ort_test_initializer(const std::string &name, uint32_t data_type,
+                                   const std::vector<int64_t> &dims,
+                                   const void *raw_data, size_t raw_len)
+  {
+    std::string tp;
+    for (int64_t d : dims)
+      tp += ort_test_fvarint(1, static_cast<uint64_t>(d));
+    tp += ort_test_fvarint(2, data_type);
+    tp += ort_test_fbytes(8, name);
+    tp += ort_test_fbytes(
+        9, std::string(static_cast<const char *>(raw_data), raw_len));
+    return tp;
+  }
+
+  std::string ort_test_node(const std::string &op_type,
+                            const std::string &name,
+                            const std::vector<std::string> &inputs,
+                            const std::vector<std::string> &outputs)
+  {
+    std::string n;
+    for (const auto &in : inputs)
+      n += ort_test_fbytes(1, in);
+    for (const auto &out : outputs)
+      n += ort_test_fbytes(2, out);
+    n += ort_test_fbytes(3, name);
+    n += ort_test_fbytes(4, op_type);
+    return n;
+  }
+
+  void write_keep_count_test_onnx(const std::string &path, int32_t keep_val)
+  {
+    const int64_t s0[1] = { 0 };
+    const int64_t e3[1] = { 3 };
+    const int64_t e2[1] = { 2 };
+    const int64_t ax0[1] = { 0 };
+    const int64_t m3[3] = { 1, 0, 0 };
+    const int64_t a3[3] = { 0, 4, 7 };
+    const int64_t m2[2] = { 1, 0 };
+    const int64_t a2[2] = { 0, 1 };
+    // Row 0 & Row 1 have high scores and det[0] = 0.0f; rows 2..3 are zero
+    // padded with det[0] = 0.0f (matching *_cpu_dyn.onnx outputs where
+    // det[0] < 0.0f never triggers).
+    const float det_tmpl[28] = {
+      0.0f, 1.0f, 0.95f, 0.1f, 0.2f, 0.5f, 0.6f, 0.0f, 2.0f, 0.85f,
+      0.2f, 0.3f, 0.7f,  0.8f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+      0.0f, 0.0f, 0.0f,  0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+    };
+    const int32_t kc_tmpl[1] = { keep_val };
+
+    std::string g;
+    g += ort_test_fbytes(
+        1, ort_test_node("Shape", "n_shape", { "data" }, { "in_shape" }));
+    g += ort_test_fbytes(1, ort_test_node("Slice", "n_sl3",
+                                          { "in_shape", "s0", "e3", "ax0" },
+                                          { "sh3" }));
+    g += ort_test_fbytes(
+        1, ort_test_node("Mul", "n_mul3", { "sh3", "m3" }, { "sh3_z" }));
+    g += ort_test_fbytes(
+        1, ort_test_node("Add", "n_add3", { "sh3_z", "a3" }, { "exp3" }));
+    g += ort_test_fbytes(1, ort_test_node("Expand", "n_exp_det",
+                                          { "det_tmpl", "exp3" },
+                                          { "detection_out" }));
+    g += ort_test_fbytes(1, ort_test_node("Slice", "n_sl2",
+                                          { "in_shape", "s0", "e2", "ax0" },
+                                          { "sh2" }));
+    g += ort_test_fbytes(
+        1, ort_test_node("Mul", "n_mul2", { "sh2", "m2" }, { "sh2_z" }));
+    g += ort_test_fbytes(
+        1, ort_test_node("Add", "n_add2", { "sh2_z", "a2" }, { "exp2" }));
+    g += ort_test_fbytes(1, ort_test_node("Expand", "n_exp_kc",
+                                          { "kc_tmpl", "exp2" },
+                                          { "keep_count" }));
+    g += ort_test_fbytes(2, "keep_count_test_graph");
+
+    g += ort_test_fbytes(5,
+                         ort_test_initializer("s0", 7, { 1 }, s0, sizeof(s0)));
+    g += ort_test_fbytes(5,
+                         ort_test_initializer("e3", 7, { 1 }, e3, sizeof(e3)));
+    g += ort_test_fbytes(5,
+                         ort_test_initializer("e2", 7, { 1 }, e2, sizeof(e2)));
+    g += ort_test_fbytes(
+        5, ort_test_initializer("ax0", 7, { 1 }, ax0, sizeof(ax0)));
+    g += ort_test_fbytes(5,
+                         ort_test_initializer("m3", 7, { 3 }, m3, sizeof(m3)));
+    g += ort_test_fbytes(5,
+                         ort_test_initializer("a3", 7, { 3 }, a3, sizeof(a3)));
+    g += ort_test_fbytes(5,
+                         ort_test_initializer("m2", 7, { 2 }, m2, sizeof(m2)));
+    g += ort_test_fbytes(5,
+                         ort_test_initializer("a2", 7, { 2 }, a2, sizeof(a2)));
+    g += ort_test_fbytes(5, ort_test_initializer("det_tmpl", 1, { 1, 4, 7 },
+                                                 det_tmpl, sizeof(det_tmpl)));
+    g += ort_test_fbytes(5, ort_test_initializer("kc_tmpl", 6, { 1, 1 },
+                                                 kc_tmpl, sizeof(kc_tmpl)));
+
+    g += ort_test_fbytes(11,
+                         ort_test_value_info("data", 1, "batch", { 3, 8, 8 }));
+    g += ort_test_fbytes(
+        12, ort_test_value_info("detection_out", 1, "batch", { 4, 7 }));
+    g += ort_test_fbytes(12,
+                         ort_test_value_info("keep_count", 6, "batch", { 1 }));
+
+    std::string opset = ort_test_fbytes(1, "") + ort_test_fvarint(2, 13);
+    std::string model = ort_test_fvarint(1, 7) + ort_test_fbytes(7, g)
+                        + ort_test_fbytes(8, opset);
+
+    std::ofstream ofs(path, std::ios::binary);
+    ofs.write(model.data(), static_cast<std::streamsize>(model.size()));
+  }
+}
+
+TEST(onnxruntimeapi, normalize_transformed_image_and_reject_zero_std)
+{
+  ImgONNXRuntimeInputFileConn input;
+  input._images.emplace_back(1, 2, CV_8UC3, cv::Scalar(10, 20, 40));
+  input._scale = 0.5f;
+  input._has_mean_scalar = true;
+  input._mean = { 1.0f, 2.0f, 0.0f };
+  input._std = { 2.0f, 1.0f, 5.0f };
+
+  const auto shape = input.batch_shape(1);
+  ASSERT_EQ((std::array<int, 3>{ 3, 1, 2 }), shape);
+  input.process_batch(1, shape[0] * shape[1] * shape[2], nullptr);
+  ASSERT_EQ(input._buf.size(), 6u);
+  EXPECT_NEAR(input._buf[0], 2.0f, 1e-5f);
+  EXPECT_NEAR(input._buf[1], 2.0f, 1e-5f);
+  EXPECT_NEAR(input._buf[2], 8.0f, 1e-5f);
+  EXPECT_NEAR(input._buf[3], 8.0f, 1e-5f);
+  EXPECT_NEAR(input._buf[4], 4.0f, 1e-5f);
+  EXPECT_NEAR(input._buf[5], 4.0f, 1e-5f);
+
+  input._batch_index = 0;
+  input._std = { 2.0f, 0.0f, 5.0f };
+  EXPECT_THROW(input.process_batch(1, 6, nullptr),
+               InputConnectorBadParamException);
+}
+
+TEST(onnxruntimeapi, service_predict_bbox_keep_count)
+{
+  std::string repo_one = "/tmp/dd_ort_det_keep_one/";
+  std::string repo_zero = "/tmp/dd_ort_det_keep_zero/";
+  mkdir(repo_one.c_str(), 0755);
+  mkdir(repo_zero.c_str(), 0755);
+
+  write_keep_count_test_onnx(repo_one + "model.onnx", 1);
+  write_keep_count_test_onnx(repo_zero + "model.onnx", 0);
+  {
+    std::ofstream cf1(repo_one + "corresp.txt");
+    cf1 << "0 background\n1 cat\n2 dog\n";
+    std::ofstream cf0(repo_zero + "corresp.txt");
+    cf0 << "0 background\n1 cat\n2 dog\n";
+  }
+
+  JsonAPI japi;
+
+  // 1. keep_count = 1 -> must stop at 1 detection (ignoring row 1 with 0.85
+  // score and rows 2..3 zero padding) across a 2-image batch
+  {
+    std::string sname = "ort_det_kc_one";
+    std::string jstr
+        = "{\"mllib\":\"onnxruntime\",\"description\":\"Test keep_count=1\","
+          "\"type\":\"supervised\",\"model\":{\"repository\":\""
+          + repo_one
+          + "\"},\"parameters\":{\"input\":{\"connector\":\"image\","
+            "\"height\":"
+            "8,\"width\":8,\"rgb\":true},\"mllib\":{\"gpu\":false,"
+            "\"bbox\":true,\"max_batch_size\":2,\"nclasses\":3,"
+            "\"allow_spinning\":false}}}";
+    std::string joutstr = japi.jrender(japi.service_create(sname, jstr));
+    ASSERT_EQ(created_str, joutstr);
+
+    std::string jpredictstr
+        = "{\"service\":\"" + sname
+          + "\",\"parameters\":{\"input\":{},\"output\":{\"bbox\":true,"
+            "\"confidence_threshold\":0.0}},\"data\":[\""
+          + resnet_onnx_repo + "cat.jpg\",\"" + yolox_onnx_repo
+          + "dog.jpg\"]}";
+    joutstr = japi.jrender(japi.service_predict(jpredictstr));
+    JDoc jd;
+    jd.Parse<rapidjson::kParseNanAndInfFlag>(joutstr.c_str());
+
+    ASSERT_TRUE(!jd.HasParseError());
+    ASSERT_EQ(200, jd["status"]["code"].GetInt());
+    ASSERT_EQ(2u, jd["body"]["predictions"].Size());
+    for (rapidjson::SizeType b = 0; b < 2; ++b)
+      {
+        const auto &preds = jd["body"]["predictions"][b]["classes"];
+        ASSERT_EQ(1u, preds.Size());
+        ASSERT_EQ(std::string(preds[0]["cat"].GetString()), "cat");
+        ASSERT_NEAR(preds[0]["prob"].GetDouble(), 0.95, 1e-4);
+        const auto &bbox = preds[0]["bbox"];
+        ASSERT_TRUE(bbox["xmin"].GetDouble() > 0.0
+                    && bbox["xmax"].GetDouble() > bbox["xmin"].GetDouble()
+                    && bbox["ymin"].GetDouble() > 0.0
+                    && bbox["ymax"].GetDouble() > bbox["ymin"].GetDouble());
+      }
+
+    joutstr = japi.jrender(japi.service_delete(sname, "{\"clear\":\"lib\"}"));
+    ASSERT_EQ(ok_str, joutstr);
+  }
+
+  // 2. keep_count = 0 -> must return 0 bboxes even at confidence_threshold=0.0
+  {
+    std::string sname = "ort_det_kc_zero";
+    std::string jstr
+        = "{\"mllib\":\"onnxruntime\",\"description\":\"Test keep_count=0\","
+          "\"type\":\"supervised\",\"model\":{\"repository\":\""
+          + repo_zero
+          + "\"},\"parameters\":{\"input\":{\"connector\":\"image\","
+            "\"height\":"
+            "8,\"width\":8,\"rgb\":true},\"mllib\":{\"gpu\":false,"
+            "\"bbox\":true,\"max_batch_size\":1,\"nclasses\":3}}}";
+    std::string joutstr = japi.jrender(japi.service_create(sname, jstr));
+    ASSERT_EQ(created_str, joutstr);
+
+    std::string jpredictstr
+        = "{\"service\":\"" + sname
+          + "\",\"parameters\":{\"input\":{},\"output\":{\"bbox\":true,"
+            "\"confidence_threshold\":0.0}},\"data\":[\""
+          + resnet_onnx_repo + "cat.jpg\"]}";
+    joutstr = japi.jrender(japi.service_predict(jpredictstr));
+    JDoc jd;
+    jd.Parse<rapidjson::kParseNanAndInfFlag>(joutstr.c_str());
+
+    ASSERT_TRUE(!jd.HasParseError());
+    ASSERT_EQ(200, jd["status"]["code"].GetInt());
+    ASSERT_EQ(1u, jd["body"]["predictions"].Size());
+    ASSERT_EQ(0u, jd["body"]["predictions"][0]["classes"].Size());
+
+    joutstr = japi.jrender(japi.service_delete(sname, "{\"clear\":\"lib\"}"));
+    ASSERT_EQ(ok_str, joutstr);
+  }
+
+  fileops::remove_dir(repo_one);
+  fileops::remove_dir(repo_zero);
+}
+
+TEST(onnxruntimeapi, service_create_invalid_batch_and_thread_params)
+{
+  JsonAPI japi;
+
+  std::string jbad_batch
+      = "{\"mllib\":\"onnxruntime\",\"type\":\"supervised\",\"model\":{"
+        "\"repository\":\""
+        + resnet_onnx_repo
+        + "\"},\"parameters\":{\"input\":{\"connector\":\"image\",\"height\":"
+          "224,\"width\":224},\"mllib\":{\"gpu\":false,"
+          "\"max_batch_size\":0}}}";
+  std::string joutstr
+      = japi.jrender(japi.service_create("ort_bad_batch", jbad_batch));
+  ASSERT_EQ(bad_param_str, joutstr);
+
+  std::string jbad_threads
+      = "{\"mllib\":\"onnxruntime\",\"type\":\"supervised\",\"model\":{"
+        "\"repository\":\""
+        + resnet_onnx_repo
+        + "\"},\"parameters\":{\"input\":{\"connector\":\"image\",\"height\":"
+          "224,\"width\":224},\"mllib\":{\"gpu\":false,"
+          "\"inter_op_threads\":-1}}}";
+  joutstr = japi.jrender(japi.service_create("ort_bad_threads", jbad_threads));
+  ASSERT_EQ(bad_param_str, joutstr);
+}
