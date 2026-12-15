@@ -22,6 +22,8 @@
 
 //#include "NvCaffeParser.h"
 #include "NvInfer.h"
+#include <cuda_runtime_api.h>
+#include <type_traits>
 
 #include "apidata.h"
 #include "tensorrtmodel.h"
@@ -43,6 +45,8 @@ namespace dd
 
   template <typename T>
   using TRTUniquePtr = std::unique_ptr<T, TRTInferDeleter>;
+  using CudaStreamPtr
+      = std::shared_ptr<std::remove_pointer<cudaStream_t>::type>;
 
   class TRTLogger : public nvinfer1::ILogger
   {
@@ -115,10 +119,12 @@ namespace dd
     int _height = 0; /**< default model height. */
     int _dla = -1;
     nvinfer1::DataType _datatype = nvinfer1::DataType::kFLOAT;
+    int _opt_batch_size = 0; // 0 = auto (max(1, _max_batch_size / 2))
     int _max_batch_size = 48;
     size_t _max_workspace_size = 1 << 30; // 1GB
     int _results_height = -1;
     std::string _engineFileName = "TRTengine";
+    std::string _extract_layer = "";
     bool _readEngine = true;
     bool _writeEngine = true;
     std::string _arch;
@@ -134,6 +140,8 @@ namespace dd
     std::shared_ptr<nvinfer1::IExecutionContext> _context = nullptr;
     std::shared_ptr<nvinfer1::IBuilderConfig> _builderc = nullptr;
     std::shared_ptr<nvinfer1::IRuntime> _runtime = nullptr;
+    CudaStreamPtr _cstream = nullptr;
+    int _cstream_gpuid = -1;
 
     bool _bbox = false;
     bool _ctc = false;
